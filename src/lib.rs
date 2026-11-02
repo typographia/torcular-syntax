@@ -10,7 +10,8 @@
 
 pub use lopdf;
 pub use lopdf::{
-    Dictionary, Document, Error, LoadOptions, Object, ObjectId, Result, SaveOptions, Stream,
+    Dictionary, Document, Error, IncrementalDocument, LoadOptions, Object, ObjectId, Result,
+    SaveOptions, Stream,
 };
 
 /// The PDF version declared in the header, e.g. `"1.7"` or `"2.0"`.
