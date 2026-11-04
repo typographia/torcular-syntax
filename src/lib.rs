@@ -118,4 +118,44 @@ mod tests {
         assert_eq!(file.len(), 9);
         assert!(!file.is_empty());
     }
+
+    #[test]
+    fn trailer_without_size_is_used_before_scanning_stream_payload() {
+        // `/Size` is required, but some writers omit it.  A full-file scan
+        // would find the fake `trailer` inside object 3's stream and use its
+        // `/Root`; the table's own trailer is authoritative.
+        let fake_trailer = b"trailer <</Size 99/Root 2 0 R>>\n";
+        let objects = [
+            "1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n".to_string(),
+            "2 0 obj\n<</Type/Pages/Count 0/Kids[]>>\nendobj\n".to_string(),
+            format!(
+                "3 0 obj\n<</Length {}>>\nstream\n{}\nendstream\nendobj\n",
+                fake_trailer.len(),
+                String::from_utf8_lossy(fake_trailer)
+            ),
+        ];
+
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for object in &objects {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(object.as_bytes());
+        }
+        let xref_offset = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 4\n0000000000 65535 f \n");
+        for offset in offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(b"trailer\n<</Root 1 0 R>>\nstartxref\n");
+        pdf.extend_from_slice(format!("{xref_offset}\n%%EOF\n").as_bytes());
+
+        let document = PdfFile::from_bytes(pdf).document().expect("document loads");
+        let root = document
+            .trailer
+            .get(b"Root")
+            .and_then(Object::as_reference)
+            .expect("trailer has a root");
+        assert_eq!(root.0, 1);
+        assert!(document.objects.contains_key(&(1, 0)));
+    }
 }
