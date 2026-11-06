@@ -67,6 +67,44 @@ impl PdfFile {
         Document::load_mem(&self.bytes)
     }
 
+    /// Whether the file was encrypted when loaded.  This remains true for an
+    /// empty user password (decrypted during load) and for a file that still
+    /// needs a password.
+    pub fn was_encrypted(&self) -> Result<bool> {
+        let document = self.document()?;
+        Ok(document.was_encrypted() || document.is_encrypted())
+    }
+
+    /// Whether the trailer still carries `/Encrypt` and therefore needs a
+    /// password before its objects can be read.
+    pub fn is_encrypted(&self) -> Result<bool> {
+        Ok(self.document()?.is_encrypted())
+    }
+
+    /// Parses and, when the file is encrypted, decrypts it with `password`.
+    ///
+    /// An encrypted file without a password returns
+    /// [`lopdf::Error::PasswordRequired`].  Reading commands should use this
+    /// entry point; [`PdfFile::document`] remains the raw loader for callers
+    /// that only need the object structure or want to report encryption.
+    pub fn document_with_password(&self, password: Option<&str>) -> Result<Document> {
+        match password {
+            Some(password) => {
+                Document::load_mem_with_options(&self.bytes, LoadOptions::with_password(password))
+            }
+            None => {
+                let document = self.document()?;
+                if document.is_encrypted() {
+                    // The reader deliberately stops before loading encrypted
+                    // objects when no password was supplied.
+                    Err(lopdf::Error::PasswordRequired)
+                } else {
+                    Ok(document)
+                }
+            }
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.bytes.len()
     }
@@ -117,6 +155,57 @@ mod tests {
         assert_eq!(file.version, Some(PdfVersion { major: 1, minor: 6 }));
         assert_eq!(file.len(), 9);
         assert!(!file.is_empty());
+    }
+
+    #[test]
+    fn decrypts_a_password_protected_pdf() {
+        use lopdf::{dictionary, EncryptionState, EncryptionVersion, Permissions};
+
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+        document.trailer.set(
+            "ID",
+            vec![
+                Object::string_literal(b"0123456789abcdef".to_vec()),
+                Object::string_literal(b"0123456789abcdef".to_vec()),
+            ],
+        );
+
+        let state = EncryptionState::try_from(EncryptionVersion::V2 {
+            document: &document,
+            owner_password: "owner",
+            user_password: "secret",
+            key_length: 128,
+            permissions: Permissions::PRINTABLE,
+        })
+        .unwrap();
+        document.encrypt(&state).unwrap();
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+
+        let file = PdfFile::from_bytes(bytes);
+        assert!(file.was_encrypted().unwrap());
+        assert!(file.document_with_password(None).is_err());
+        let opened = file.document_with_password(Some("secret")).unwrap();
+        assert_eq!(opened.get_pages().len(), 1);
+        assert!(file.document_with_password(Some("wrong")).is_err());
     }
 
     #[test]
