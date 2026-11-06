@@ -6,7 +6,13 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
-[dependencies]
+# The browser target needs getrandom's wasm_js backend for encryption IVs.
+# Native keeps lopdf's date and rayon features; the wasm core is single-threaded
+# and does not need the clock backend.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+lopdf = { path = "../../vendor/lopdf", default-features = false, features = ["wasm_js"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 lopdf = { path = "../../vendor/lopdf" }
 
 [lints]
