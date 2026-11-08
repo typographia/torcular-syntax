@@ -375,4 +375,76 @@ mod tests {
         let plain = filter.decrypt(&key, &corrupt).expect("fail soft");
         assert!(!plain.is_empty());
     }
+    #[test]
+    fn newer_free_entries_do_not_resurrect_older_objects() {
+        use crate::lopdf::xref::{Xref, XrefEntry, XrefType};
+
+        // Direct merge: a newer free entry shadows an older live one, while
+        // a higher generation beats a lower one.
+        let mut newer = Xref::new(0, XrefType::CrossReferenceTable);
+        newer.insert(7, XrefEntry::Free);
+        newer.insert(
+            8,
+            XrefEntry::Normal {
+                offset: 10,
+                generation: 1,
+            },
+        );
+        let mut older = Xref::new(0, XrefType::CrossReferenceTable);
+        older.insert(
+            7,
+            XrefEntry::Normal {
+                offset: 20,
+                generation: 0,
+            },
+        );
+        older.insert(
+            8,
+            XrefEntry::Normal {
+                offset: 30,
+                generation: 2,
+            },
+        );
+        newer.merge(older);
+        assert!(matches!(newer.get(7), Some(XrefEntry::Free)));
+        assert!(matches!(
+            newer.get(8),
+            Some(XrefEntry::Normal {
+                offset: 30,
+                generation: 2
+            })
+        ));
+
+        // A whole document: the second revision frees object 3.
+        let header = "%PDF-1.4\n";
+        let objects = [
+            "1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n",
+            "2 0 obj\n<</Type/Pages/Kids[]/Count 0>>\nendobj\n",
+            "3 0 obj\n<</Type/X>>\nendobj\n",
+        ];
+        let mut pdf = header.as_bytes().to_vec();
+        let mut offsets = Vec::new();
+        for object in objects {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(object.as_bytes());
+        }
+        let first_xref = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 4\n0000000000 65535 f \n");
+        for offset in &offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(b"trailer\n<</Root 1 0 R/Size 4>>\nstartxref\n");
+        pdf.extend_from_slice(format!("{first_xref}\n%%EOF\n").as_bytes());
+
+        let second_xref = pdf.len();
+        pdf.extend_from_slice(b"xref\n3 1\n0000000000 00001 f \ntrailer\n");
+        pdf.extend_from_slice(
+            format!("<</Size 4/Prev {first_xref}>>\nstartxref\n{second_xref}\n%%EOF\n").as_bytes(),
+        );
+
+        let document = PdfFile::from_bytes(pdf).document().expect("document loads");
+        assert!(document.get_object((3, 0)).is_err());
+        assert!(document.get_object((3, 1)).is_err());
+        assert!(document.catalog().is_ok());
+    }
 }
