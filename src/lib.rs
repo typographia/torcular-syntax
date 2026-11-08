@@ -265,4 +265,44 @@ mod tests {
         assert_eq!(root.0, 1);
         assert!(document.objects.contains_key(&(1, 0)));
     }
+    #[test]
+    fn inline_page_dictionaries_become_pages() {
+        // A damaged producer can put page dictionaries straight into /Kids,
+        // including a nested inline /Pages node.  Every leaf must get an id.
+        let objects = [
+            "1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n".to_string(),
+            "2 0 obj\n<</Type/Pages/Kids[<</Type/Page/MediaBox[0 0 100 100]>>\
+<</Type/Pages/Kids[<</Type/Page/MediaBox[0 0 200 200]>>]/Count 1>>]/Count 2>>\nendobj\n"
+                .to_string(),
+        ];
+
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
+        for object in &objects {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(object.as_bytes());
+        }
+        let xref_offset = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 3\n0000000000 65535 f \n");
+        for offset in offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(b"trailer\n<</Root 1 0 R/Size 3>>\nstartxref\n");
+        pdf.extend_from_slice(format!("{xref_offset}\n%%EOF\n").as_bytes());
+
+        let document = PdfFile::from_bytes(pdf).document().expect("document loads");
+        let pages = document.get_pages();
+        assert_eq!(pages.len(), 2);
+        for page_id in pages.values() {
+            let page = document.get_dictionary(*page_id).expect("page dictionary");
+            assert_eq!(
+                page.get(b"MediaBox")
+                    .expect("MediaBox")
+                    .as_array()
+                    .expect("array")
+                    .len(),
+                4
+            );
+        }
+    }
 }
