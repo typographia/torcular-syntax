@@ -352,4 +352,27 @@ mod tests {
         assert!(document.trailer.get(b"Info").is_ok(), "inherited /Info");
         assert!(document.catalog().is_ok());
     }
+    #[test]
+    fn short_or_mis_padded_aes_data_is_not_fatal() {
+        use crate::lopdf::encryption::crypt_filters::{Aes128CryptFilter, CryptFilter};
+
+        let filter = Aes128CryptFilter;
+        let key = [7u8; 16];
+        assert_eq!(filter.decrypt(&key, &[]).unwrap(), Vec::<u8>::new());
+        assert_eq!(filter.decrypt(&key, &[0u8; 10]).unwrap(), Vec::<u8>::new());
+
+        let ciphertext = filter.encrypt(&key, b"hello").unwrap();
+        // A partial trailing block is ignored instead of rejecting the object.
+        let mut partial = ciphertext.clone();
+        partial.push(0);
+        assert!(filter.decrypt(&key, &partial).is_ok());
+
+        // Invalid PKCS#5 padding returns the unpadded block, not an error.
+        let mut corrupt = ciphertext;
+        if let Some(last) = corrupt.last_mut() {
+            *last ^= 0xff;
+        }
+        let plain = filter.decrypt(&key, &corrupt).expect("fail soft");
+        assert!(!plain.is_empty());
+    }
 }
