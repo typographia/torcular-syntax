@@ -401,6 +401,67 @@ mod tests {
     }
 
     #[test]
+    fn stream_length_recovery_stays_inside_the_object() {
+        fn document_with_stream(object3: &str) -> Document {
+            let objects = [
+                "1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n".to_string(),
+                "2 0 obj\n<</Type/Pages/Kids[]/Count 0>>\nendobj\n".to_string(),
+                object3.to_string(),
+                "4 0 obj\n<</Type/X>>\nendobj\n".to_string(),
+            ];
+            let mut pdf = b"%PDF-1.4\n".to_vec();
+            let mut offsets = Vec::new();
+            for object in &objects {
+                offsets.push(pdf.len());
+                pdf.extend_from_slice(object.as_bytes());
+            }
+            let xref_offset = pdf.len();
+            pdf.extend_from_slice(b"xref\n0 5\n0000000000 65535 f \n");
+            for offset in offsets {
+                pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+            }
+            pdf.extend_from_slice(b"trailer\n<</Root 1 0 R/Size 5>>\nstartxref\n");
+            pdf.extend_from_slice(format!("{xref_offset}\n%%EOF\n").as_bytes());
+            PdfFile::from_bytes(pdf).document().expect("document loads")
+        }
+
+        fn stream_content(document: &Document) -> Vec<u8> {
+            document
+                .get_object((3, 0))
+                .expect("stream object")
+                .as_stream()
+                .expect("stream")
+                .get_plain_content()
+                .expect("plain content")
+        }
+
+        // A producer that omits `endstream` still has a usable `endobj`
+        // boundary (pdfium FindStreamEndPos, cpdf_syntax_parser.cpp:742-775).
+        let document =
+            document_with_stream("3 0 obj\n<</Length 999>>\nstream\nBARE-ENDOBJ\nendobj\n");
+        assert_eq!(stream_content(&document), b"BARE-ENDOBJ");
+        assert!(document.get_object((4, 0)).is_ok());
+
+        // Misspelled terminators accepted by pdf.js are accepted here too.
+        let document =
+            document_with_stream("3 0 obj\n<</Length 3>>\nstream\nMISSPELLED\nendsteam\nendobj\n");
+        assert_eq!(stream_content(&document), b"MISSPELLED");
+        assert!(document.get_object((4, 0)).is_ok());
+
+        // A negative length is not fatal; recovery still delimits the payload.
+        let document =
+            document_with_stream("3 0 obj\n<</Length -7>>\nstream\nNEGATIVE\nendstream\nendobj\n");
+        assert_eq!(stream_content(&document), b"NEGATIVE");
+        assert!(document.get_object((4, 0)).is_ok());
+
+        // With no terminator at all the scan stops at the next xref object
+        // start: the stream stays empty and the neighbour is untouched.
+        let document = document_with_stream("3 0 obj\n<</Length 999>>\nstream\nunterminated\n");
+        assert!(stream_content(&document).is_empty());
+        assert!(document.get_object((4, 0)).is_ok());
+    }
+
+    #[test]
     fn trailer_without_size_is_used_before_scanning_stream_payload() {
         // `/Size` is required, but some writers omit it.  A full-file scan
         // would find the fake `trailer` inside object 3's stream and use its
