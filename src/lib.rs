@@ -47,6 +47,12 @@ pub fn header_version(bytes: &[u8]) -> Option<PdfVersion> {
     PdfVersion::parse(std::str::from_utf8(&rest[..end]).ok()?)
 }
 
+/// Default per-stream ceiling for eagerly decoded object/xref streams.
+/// pdfium uses 20 MiB (`fpdf_parser_decode.cpp:41`); 64 MiB leaves room for
+/// large but legitimate object streams while still bounding a decompression
+/// bomb before any caller code runs.
+pub const DEFAULT_MAX_DECOMPRESSED_SIZE: usize = 64 * 1024 * 1024;
+
 /// A parsed PDF file.  The full document is available through
 /// [`lopdf::Document`]; this type keeps the original bytes and the header
 /// version, which are both needed by the writer and the CLI.
@@ -63,8 +69,18 @@ impl PdfFile {
     }
 
     /// Parses the document with the vendored syntax layer.
+    ///
+    /// Eagerly decoded object/xref streams are bounded by
+    /// [`DEFAULT_MAX_DECOMPRESSED_SIZE`]; content and image streams keep
+    /// their own lazy limits.
     pub fn document(&self) -> Result<Document> {
-        Document::load_mem(&self.bytes)
+        Document::load_mem_with_options(
+            &self.bytes,
+            LoadOptions {
+                max_decompressed_size: Some(DEFAULT_MAX_DECOMPRESSED_SIZE),
+                ..LoadOptions::default()
+            },
+        )
     }
 
     /// Whether the file was encrypted when loaded.  This remains true for an
@@ -90,7 +106,9 @@ impl PdfFile {
     pub fn document_with_password(&self, password: Option<&str>) -> Result<Document> {
         match password {
             Some(password) => {
-                Document::load_mem_with_options(&self.bytes, LoadOptions::with_password(password))
+                let mut options = LoadOptions::with_password(password);
+                options.max_decompressed_size = Some(DEFAULT_MAX_DECOMPRESSED_SIZE);
+                Document::load_mem_with_options(&self.bytes, options)
             }
             None => {
                 let document = self.document()?;
