@@ -447,4 +447,43 @@ mod tests {
         assert!(document.get_object((3, 1)).is_err());
         assert!(document.catalog().is_ok());
     }
+    #[test]
+    fn recovery_reads_a_cross_reference_stream_trailer() {
+        let header = "%PDF-1.5\n";
+        let obj1 = "1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n";
+        let obj2 = "2 0 obj\n<</Type/Pages/Kids[]/Count 0>>\nendobj\n";
+        let mut pdf = header.as_bytes().to_vec();
+        let offset1 = pdf.len();
+        pdf.extend_from_slice(obj1.as_bytes());
+        let offset2 = pdf.len();
+        pdf.extend_from_slice(obj2.as_bytes());
+        let offset3 = pdf.len();
+
+        let mut entries = Vec::new();
+        let push = |kind: u8, offset: u32, generation: u16, entries: &mut Vec<u8>| {
+            entries.push(kind);
+            entries.extend_from_slice(&offset.to_be_bytes());
+            entries.extend_from_slice(&generation.to_be_bytes());
+        };
+        push(0, 0, 65535, &mut entries); // object 0
+        push(1, offset1 as u32, 0, &mut entries);
+        push(1, offset2 as u32, 0, &mut entries);
+        push(1, offset3 as u32, 0, &mut entries);
+
+        pdf.extend_from_slice(
+            format!(
+                "3 0 obj\n<</Type/XRef/Size 4/Root 1 0 R/W[1 4 2]/Length {}>>\nstream\n",
+                entries.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&entries);
+        pdf.extend_from_slice(b"\nendstream\nendobj\nstartxref\n0\n%%EOF\n");
+
+        let document = PdfFile::from_bytes(pdf)
+            .document()
+            .expect("recovered document");
+        assert!(document.catalog().is_ok());
+        assert_eq!(document.get_pages().len(), 0);
+    }
 }
