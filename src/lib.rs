@@ -530,4 +530,51 @@ mod tests {
         ));
         assert!(loaded.catalog().is_ok());
     }
+    #[test]
+    fn signature_contents_are_never_encrypted_or_decrypted() {
+        use crate::lopdf::dictionary;
+        use crate::lopdf::encryption::{
+            decrypt_object, encrypt_object, EncryptionState, EncryptionVersion, Permissions,
+        };
+
+        let mut document = Document::new();
+        document.trailer.set(
+            "ID",
+            vec![
+                Object::string_literal(vec![0u8; 16]),
+                Object::string_literal(vec![1u8; 16]),
+            ],
+        );
+        let state = EncryptionState::try_from(EncryptionVersion::V2 {
+            document: &document,
+            owner_password: "owner",
+            user_password: "",
+            key_length: 128,
+            permissions: Permissions::all(),
+        })
+        .expect("encryption state");
+
+        let raw_contents: [u8; 16] = *b"0123456789ABCDEF";
+        let mut object = Object::Dictionary(dictionary! {
+            "Type" => "Sig",
+            "Contents" => Object::String(raw_contents.to_vec(), crate::lopdf::StringFormat::Hexadecimal),
+            "Reason" => Object::string_literal(b"hello".to_vec()),
+        });
+        let id = (5, 0);
+        encrypt_object(&state, id, &mut object).unwrap();
+        {
+            let dict = object.as_dict().unwrap();
+            assert_eq!(
+                dict.get(b"Contents").unwrap().as_str().unwrap(),
+                raw_contents
+            );
+        }
+        decrypt_object(&state, id, &mut object).unwrap();
+        let dict = object.as_dict().unwrap();
+        assert_eq!(
+            dict.get(b"Contents").unwrap().as_str().unwrap(),
+            raw_contents
+        );
+        assert_eq!(dict.get(b"Reason").unwrap().as_str().unwrap(), b"hello");
+    }
 }
