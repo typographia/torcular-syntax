@@ -627,6 +627,93 @@ mod tests {
     }
 
     #[test]
+    fn compressed_members_must_match_the_declared_index() {
+        // Bulk object-stream loading must honour the same identity as the
+        // on-demand path: the member at a type-2 index must carry the xref's
+        // object number, and only the first `/N` pairs are addressable
+        // (pdfium CPDF_ObjectStream::ParseObject,
+        // cpdf_object_stream.cpp:82-101; Init, :104-120).
+        fn build(n: i64, entry12: Option<u16>, entry13: Option<u16>) -> Document {
+            let mut pdf = b"%PDF-1.5\n".to_vec();
+            let object1 = "1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n";
+            let object2 = "2 0 obj\n<</Type/Pages/Kids[]/Count 0>>\nendobj\n";
+            // Index pairs: object 10 at offset 0, object 12 at offset 14.
+            let index_block = "10 0 12 14 ";
+            let body = "<< /Val 10 >> << /Val 12 >>";
+            let content = format!("{index_block}{body}");
+            let object3 = format!(
+                "3 0 obj\n<</Type/ObjStm/N {n}/First {}/Length {}>>\nstream\n{}\nendstream\nendobj\n",
+                index_block.len(),
+                content.len(),
+                content
+            );
+
+            let mut object_offsets = Vec::new();
+            for object in [object1, object2, object3.as_str()] {
+                object_offsets.push(pdf.len() as u32);
+                pdf.extend_from_slice(object.as_bytes());
+            }
+
+            let mut entries = Vec::new();
+            let push = |kind: u8, field2: u32, field3: u16, entries: &mut Vec<u8>| {
+                entries.push(kind);
+                entries.extend_from_slice(&field2.to_be_bytes());
+                entries.extend_from_slice(&field3.to_be_bytes());
+            };
+            push(0, 0, 65535, &mut entries); // object 0
+            for offset in &object_offsets {
+                push(1, *offset, 0, &mut entries);
+            }
+            push(1, pdf.len() as u32, 0, &mut entries); // object 4: the xref stream
+            for _ in 5..=9 {
+                push(0, 0, 0, &mut entries);
+            }
+            push(2, 3, 0, &mut entries); // object 10 -> index 0 (member 10)
+            push(0, 0, 0, &mut entries); // object 11 free
+            match entry12 {
+                Some(index) => push(2, 3, index, &mut entries),
+                None => push(0, 0, 0, &mut entries),
+            }
+            match entry13 {
+                Some(index) => push(2, 3, index, &mut entries),
+                None => push(0, 0, 0, &mut entries),
+            }
+
+            let xref_offset = pdf.len() as u32;
+            pdf.extend_from_slice(
+                format!(
+                    "4 0 obj\n<</Type/XRef/Size 14/Root 1 0 R/W[1 4 2]/Length {}>>\nstream\n",
+                    entries.len()
+                )
+                .as_bytes(),
+            );
+            pdf.extend_from_slice(&entries);
+            pdf.extend_from_slice(b"\nendstream\nendobj\nstartxref\n");
+            pdf.extend_from_slice(format!("{xref_offset}\n%%EOF\n").as_bytes());
+
+            PdfFile::from_bytes(pdf).document().expect("document loads")
+        }
+
+        let value = |document: &Document, id: u32| {
+            document
+                .get_object((id, 0))
+                .ok()
+                .and_then(|object| object.as_dict().ok())
+                .and_then(|dict| dict.get(b"Val").and_then(Object::as_i64).ok())
+        };
+
+        // The declared index matches the member.
+        assert_eq!(value(&build(2, Some(1), None), 12), Some(12));
+        // The index points at member 10, not object 12.
+        assert_eq!(value(&build(2, Some(0), None), 12), None);
+        // The index points at member 12, not object 13.
+        assert_eq!(value(&build(2, None, Some(1)), 13), None);
+        // Member 12 exists at index 1, but /N = 1 leaves only index 0
+        // addressable.
+        assert_eq!(value(&build(1, Some(1), None), 12), None);
+    }
+
+    #[test]
     fn recovery_ignores_trailers_inside_streams() {
         // No usable xref section (startxref 0): recovery scans object headers
         // and trailers.  A trailer lookalike inside object 3's payload and a
