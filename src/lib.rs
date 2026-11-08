@@ -462,6 +462,45 @@ mod tests {
     }
 
     #[test]
+    fn recovery_ignores_trailers_inside_streams() {
+        // No usable xref section (startxref 0): recovery scans object headers
+        // and trailers.  A trailer lookalike inside object 3's payload and a
+        // later trailer whose /Root is object 3 (a stream, not a catalog) must
+        // both lose to the real trailer (pdfium RebuildCrossRef,
+        // cpdf_parser.cpp:809-859).
+        let fake_in_payload = b"trailer <</Size 9/Root 3 0 R>>";
+        let objects = [
+            "1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n".to_string(),
+            "2 0 obj\n<</Type/Pages/Kids[]/Count 0>>\nendobj\n".to_string(),
+            "trailer\n<</Size 9/Root 1 0 R>>\n".to_string(),
+            "trailer\n<</Size 9/Root 3 0 R>>\n".to_string(),
+            format!(
+                "3 0 obj\n<</Length {}>>\nstream\n{}\nendstream\nendobj\n",
+                fake_in_payload.len(),
+                String::from_utf8_lossy(fake_in_payload)
+            ),
+        ];
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        for object in &objects {
+            pdf.extend_from_slice(object.as_bytes());
+        }
+        pdf.extend_from_slice(b"startxref\n0\n%%EOF\n");
+
+        let document = PdfFile::from_bytes(pdf).document().expect("recovered");
+        assert!(document.catalog().is_ok());
+        assert_eq!(document.get_pages().len(), 0);
+        assert_eq!(
+            document
+                .trailer
+                .get(b"Root")
+                .and_then(Object::as_reference)
+                .expect("real /Root")
+                .0,
+            1
+        );
+    }
+
+    #[test]
     fn trailer_without_size_is_used_before_scanning_stream_payload() {
         // `/Size` is required, but some writers omit it.  A full-file scan
         // would find the fake `trailer` inside object 3's stream and use its
