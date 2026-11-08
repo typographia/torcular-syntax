@@ -305,4 +305,51 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn newer_trailer_inherits_missing_keys_from_older_revisions() {
+        let header = "%PDF-1.4\n";
+        let objects = [
+            "1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n",
+            "2 0 obj\n<</Type/Pages/Kids[]/Count 0>>\nendobj\n",
+            "3 0 obj\n<</Title(Old)>>\nendobj\n",
+        ];
+        let mut pdf = header.as_bytes().to_vec();
+        let mut offsets = Vec::new();
+        for object in objects {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(object.as_bytes());
+        }
+        let first_xref = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 4\n0000000000 65535 f \n");
+        for offset in &offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(b"trailer\n<</Root 1 0 R/Info 3 0 R/Size 4>>\nstartxref\n");
+        pdf.extend_from_slice(format!("{first_xref}\n%%EOF\n").as_bytes());
+
+        // Incremental update: a new object and a trailer that omits /Root and
+        // /Info.  Both must be inherited from the older revision.
+        let object4 = pdf.len();
+        pdf.extend_from_slice(b"4 0 obj\n<</Type/X>>\nendobj\n");
+        let second_xref = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 1\n0000000000 65535 f \n4 1\n");
+        pdf.extend_from_slice(format!("{object4:010} 00000 n \n").as_bytes());
+        pdf.extend_from_slice(b"trailer\n<</Size 5/Prev ");
+        pdf.extend_from_slice(
+            format!("{first_xref}>>\nstartxref\n{second_xref}\n%%EOF\n").as_bytes(),
+        );
+
+        let document = PdfFile::from_bytes(pdf).document().expect("document loads");
+        assert_eq!(
+            document
+                .trailer
+                .get(b"Root")
+                .and_then(Object::as_reference)
+                .expect("inherited /Root")
+                .0,
+            1
+        );
+        assert!(document.trailer.get(b"Info").is_ok(), "inherited /Info");
+        assert!(document.catalog().is_ok());
+    }
 }
