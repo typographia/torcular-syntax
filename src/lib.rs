@@ -309,6 +309,98 @@ mod tests {
     }
 
     #[test]
+    fn crypt_filter_name_overrides_stream_cipher() {
+        use lopdf::encryption::crypt_filters::{Aes128CryptFilter, CryptFilter};
+        use lopdf::{dictionary, EncryptionState, EncryptionVersion, Permissions, Stream};
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        let mut document = Document::new();
+        document.trailer.set(
+            "ID",
+            vec![
+                Object::string_literal(b"0123456789abcdef".to_vec()),
+                Object::string_literal(b"0123456789abcdef".to_vec()),
+            ],
+        );
+        let mut filters: BTreeMap<Vec<u8>, Arc<dyn CryptFilter>> = BTreeMap::new();
+        filters.insert(b"StdCF".to_vec(), Arc::new(Aes128CryptFilter));
+        let state = EncryptionState::try_from(EncryptionVersion::V4 {
+            document: &document,
+            encrypt_metadata: true,
+            crypt_filters: filters,
+            stream_filter: b"StdCF".to_vec(),
+            string_filter: b"StdCF".to_vec(),
+            owner_password: "owner",
+            user_password: "user",
+            permissions: Permissions::all(),
+        })
+        .expect("encryption state");
+        let id = (4, 0);
+
+        // `/Crypt` in the chain replaces the document default, and the
+        // per-index DecodeParms entry names it.  A decrypted stream drops
+        // Crypt so FlateDecode sees plaintext (pdf.js parser.js:728-735,
+        // crypto.js:1305-1352).
+        let mut plain = Vec::new();
+        for _ in 0..20 {
+            plain.extend_from_slice(b"hello ");
+        }
+        let mut stream = Stream::new(dictionary! {}, plain.clone());
+        stream.compress().expect("compress fixture");
+        assert!(stream.dict.get(b"Filter").is_ok(), "fixture compressed");
+        stream.dict.set(
+            "Filter",
+            vec![
+                Object::Name(b"Crypt".to_vec()),
+                Object::Name(b"FlateDecode".to_vec()),
+            ],
+        );
+        stream.dict.set(
+            "DecodeParms",
+            Object::Array(vec![
+                Object::Dictionary(dictionary! { "Name" => "StdCF" }),
+                Object::Null,
+            ]),
+        );
+        let compressed = stream.content.clone();
+        let mut object = Object::Stream(stream);
+
+        lopdf::encryption::encrypt_object(&state, id, &mut object).expect("encrypt");
+        assert_ne!(
+            object.as_stream().unwrap().content,
+            compressed,
+            "the named crypt filter encrypts the payload"
+        );
+        lopdf::encryption::decrypt_object(&state, id, &mut object).expect("decrypt");
+
+        let stream = object.as_stream().unwrap();
+        assert_eq!(stream.content, compressed);
+        assert_eq!(
+            stream.filters().unwrap(),
+            vec![&b"FlateDecode"[..]],
+            "Crypt is removed from the decode chain"
+        );
+        assert!(stream.dict.get(b"DecodeParms").is_err());
+        assert_eq!(stream.get_plain_content().unwrap(), plain);
+
+        // An unnamed /Crypt is Identity even though the default is AES.
+        let mut object = Object::Stream(Stream::new(
+            dictionary! {
+                "Filter" => vec![Object::Name(b"Crypt".to_vec())],
+                "DecodeParms" => Object::Array(vec![Object::Dictionary(dictionary! {})]),
+            },
+            b"plaintext".to_vec(),
+        ));
+        lopdf::encryption::encrypt_object(&state, id, &mut object).expect("encrypt identity");
+        assert_eq!(object.as_stream().unwrap().content, b"plaintext");
+        lopdf::encryption::decrypt_object(&state, id, &mut object).expect("decrypt identity");
+        let stream = object.as_stream().unwrap();
+        assert!(stream.dict.get(b"Filter").is_err());
+        assert_eq!(stream.get_plain_content().unwrap(), b"plaintext");
+    }
+
+    #[test]
     fn trailer_without_size_is_used_before_scanning_stream_payload() {
         // `/Size` is required, but some writers omit it.  A full-file scan
         // would find the fake `trailer` inside object 3's stream and use its
