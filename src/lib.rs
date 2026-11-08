@@ -33,18 +33,37 @@ impl PdfVersion {
 
 /// Reads the `%PDF-x.y` header from the first 1024 bytes.
 ///
+/// The grammar matches the lenient reader in `vendor/lopdf`
+/// (`parser::header`): a bare `%PDF` or `%PDF-` with no digits defaults to
+/// 1.7, and a missing minor version means `.0`.  A file the reader accepts
+/// therefore always has a version the writer can emit.
+///
 /// The header is allowed to be preceded by junk, so this scans rather than
 /// assuming offset zero.
 pub fn header_version(bytes: &[u8]) -> Option<PdfVersion> {
     let window = &bytes[..bytes.len().min(1024)];
-    let marker = b"%PDF-";
+    let marker = b"%PDF";
     let start = window.windows(marker.len()).position(|w| w == marker)?;
     let rest = &window[start + marker.len()..];
+    let Some(rest) = rest.strip_prefix(b"-") else {
+        // The lenient reader repairs a bare `%PDF` header as 1.7.
+        return Some(PdfVersion { major: 1, minor: 7 });
+    };
     let end = rest
         .iter()
         .position(|b| !(b.is_ascii_digit() || *b == b'.'))
         .unwrap_or(rest.len());
-    PdfVersion::parse(std::str::from_utf8(&rest[..end]).ok()?)
+    let raw = std::str::from_utf8(&rest[..end]).ok()?;
+    if raw.is_empty() {
+        return Some(PdfVersion { major: 1, minor: 7 });
+    }
+    let mut parts = raw.split('.');
+    let major: u8 = parts.next()?.parse().ok()?;
+    let minor: u8 = match parts.next() {
+        Some(minor) => minor.parse().ok()?,
+        None => 0,
+    };
+    Some(PdfVersion { major, minor })
 }
 
 /// Default per-stream ceiling for eagerly decoded object/xref streams.
@@ -165,6 +184,53 @@ mod tests {
     #[test]
     fn rejects_a_non_pdf() {
         assert_eq!(header_version(b"not a pdf"), None);
+    }
+
+    #[test]
+    fn header_tolerance_is_read_write_consistent() {
+        // The version probe accepts the same damaged headers as the lenient
+        // reader, so a document that loads is always writable (gap P16).
+        assert_eq!(
+            header_version(b"%PDF\n"),
+            Some(PdfVersion { major: 1, minor: 7 })
+        );
+        assert_eq!(
+            header_version(b"%PDF-\n"),
+            Some(PdfVersion { major: 1, minor: 7 })
+        );
+        assert_eq!(
+            header_version(b"%PDF-1\n"),
+            Some(PdfVersion { major: 1, minor: 0 })
+        );
+        assert_eq!(
+            header_version(b"%PDF-1.7.2\n"),
+            Some(PdfVersion { major: 1, minor: 7 })
+        );
+        assert_eq!(header_version(b"not a pdf"), None);
+
+        // A bare `%PDF` line still parses through the reader and leaves a
+        // version for the writer.
+        let objects = [
+            "1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n",
+            "2 0 obj\n<</Type/Pages/Kids[]/Count 0>>\nendobj\n",
+        ];
+        let mut pdf = b"%PDF\n".to_vec();
+        let mut offsets = Vec::new();
+        for object in objects {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(object.as_bytes());
+        }
+        let xref_offset = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 3\n0000000000 65535 f \n");
+        for offset in offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(b"trailer\n<</Root 1 0 R/Size 3>>\nstartxref\n");
+        pdf.extend_from_slice(format!("{xref_offset}\n%%EOF\n").as_bytes());
+
+        let file = PdfFile::from_bytes(pdf);
+        assert_eq!(file.version, Some(PdfVersion { major: 1, minor: 7 }));
+        assert!(file.document().is_ok());
     }
 
     #[test]
@@ -459,6 +525,105 @@ mod tests {
         let document = document_with_stream("3 0 obj\n<</Length 999>>\nstream\nunterminated\n");
         assert!(stream_content(&document).is_empty());
         assert!(document.get_object((4, 0)).is_ok());
+    }
+
+    #[test]
+    fn object_stream_index_matches_member_identity() {
+        // Type-2 xref entries select a member by index.  The member at that
+        // index must also carry the requested object number; a corrupt index
+        // must not return a different member, and a stream that is not
+        // /Type /ObjStm is not an object table (pdfium
+        // cpdf_object_stream.cpp:23-101).
+        let header = "%PDF-1.5\n";
+        let mut pdf = header.as_bytes().to_vec();
+
+        let object1 = "1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n";
+        let object2 = "2 0 obj\n<</Type/Pages/Kids[]/Count 0>>\nendobj\n";
+        let index_block = "10 0 11 14 ";
+        let members_body = "<< /Val 10 >> << /Val 11 >>";
+        let content = format!("{index_block}{members_body}");
+        let object3 = format!(
+            "3 0 obj\n<</Type/ObjStm/N 2/First {}/Length {}>>\nstream\n{}\nendstream\nendobj\n",
+            index_block.len(),
+            content.len(),
+            content
+        );
+        let object4 = "4 0 obj\n<</Type/Data/Length 4>>\nstream\ndata\nendstream\nendobj\n";
+
+        let mut offsets = Vec::new();
+        for object in [object1, object2, &object3, object4] {
+            offsets.push(pdf.len() as u32);
+            pdf.extend_from_slice(object.as_bytes());
+        }
+        let xref_offset = pdf.len() as u32;
+
+        let mut entries = Vec::new();
+        let push = |kind: u8, field2: u32, field3: u16, entries: &mut Vec<u8>| {
+            entries.push(kind);
+            entries.extend_from_slice(&field2.to_be_bytes());
+            entries.extend_from_slice(&field3.to_be_bytes());
+        };
+        push(0, 0, 65535, &mut entries); // object 0
+        for offset in &offsets {
+            push(1, *offset, 0, &mut entries); // objects 1-4
+        }
+        push(1, xref_offset, 0, &mut entries); // object 5: the xref stream
+        for _ in 6..=9 {
+            push(0, 0, 0, &mut entries); // unused numbers
+        }
+        push(2, 3, 0, &mut entries); // object 10 -> index 0 (member 10)
+        push(2, 3, 1, &mut entries); // object 11 -> index 1 (member 11)
+        push(2, 3, 1, &mut entries); // object 12 -> index 1 (member 11: corrupt)
+        push(2, 3, 5, &mut entries); // object 13 -> index out of range
+        push(2, 4, 0, &mut entries); // object 14 -> a non-ObjStm container
+
+        pdf.extend_from_slice(
+            format!(
+                "5 0 obj\n<</Type/XRef/Size 15/Root 1 0 R/W[1 4 2]/Length {}>>\nstream\n",
+                entries.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&entries);
+        pdf.extend_from_slice(b"\nendstream\nendobj\nstartxref\n");
+        pdf.extend_from_slice(format!("{xref_offset}\n%%EOF\n").as_bytes());
+
+        let document = PdfFile::from_bytes(pdf).document().expect("document loads");
+        assert_eq!(
+            document
+                .get_object((10, 0))
+                .expect("object 10")
+                .as_dict()
+                .expect("dict")
+                .get(b"Val")
+                .and_then(Object::as_i64)
+                .expect("value"),
+            10
+        );
+        assert_eq!(
+            document
+                .get_object((11, 0))
+                .expect("object 11")
+                .as_dict()
+                .expect("dict")
+                .get(b"Val")
+                .and_then(Object::as_i64)
+                .expect("value"),
+            11
+        );
+        assert!(
+            document.get_object((12, 0)).is_err(),
+            "index pointing at another member must not resolve"
+        );
+        assert!(
+            document.get_object((13, 0)).is_err(),
+            "out-of-range index is not a member"
+        );
+        assert!(
+            document.get_object((14, 0)).is_err(),
+            "a non-ObjStm container is not an object table"
+        );
+        assert_eq!(document.get_pages().len(), 0);
     }
 
     #[test]
