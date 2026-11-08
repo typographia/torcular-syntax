@@ -353,6 +353,109 @@ mod tests {
         assert!(document.catalog().is_ok());
     }
     #[test]
+    fn malformed_to_unicode_section_drops_only_that_section() {
+        use lopdf::ToUnicodeCMap;
+
+        // The middle bfrange declares two entries but contains one; pdfium
+        // drops that whole section and keeps the bfchar sections around it
+        // (cpdf_tounicodemap.cpp:180-259).
+        let data = br#"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CMapName /Adobe-Identity-UCS def
+/CMapType 2 def
+1 begincodespacerange
+<0000> <FFFF>
+endcodespacerange
+1 beginbfchar
+<0041> <0058>
+endbfchar
+2 beginbfrange
+<0010> <0011> <0061>
+endbfrange
+1 beginbfchar
+<0042> <0059>
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end"#;
+
+        let cmap = ToUnicodeCMap::parse(data.to_vec()).expect("tolerant parse");
+        assert_eq!(cmap.get(0x41, 2), Some(vec![0x0058]));
+        assert_eq!(cmap.get(0x42, 2), Some(vec![0x0059]));
+        assert_eq!(cmap.get(0x10, 2), None, "dropped section left no entry");
+        assert_eq!(cmap.get(0x11, 2), None);
+    }
+
+    #[test]
+    fn to_unicode_duplicate_codes_last_wins() {
+        use lopdf::ToUnicodeCMap;
+
+        let data = br#"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CMapType 2 def
+1 begincodespacerange
+<0000> <FFFF>
+endcodespacerange
+1 beginbfrange
+<0041> <0043> <0061>
+endbfrange
+1 beginbfchar
+<0042> <0058>
+endbfchar
+1 beginbfchar
+<0042> <005A>
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end"#;
+
+        let cmap = ToUnicodeCMap::parse(data.to_vec()).expect("parse");
+        assert_eq!(cmap.get(0x41, 2), Some(vec![0x0061]));
+        // The bfchar overrides the earlier range, and the later of two
+        // duplicate bfchar entries wins.
+        assert_eq!(cmap.get(0x42, 2), Some(vec![0x005A]));
+        assert_eq!(cmap.get(0x43, 2), Some(vec![0x0063]));
+    }
+
+    #[test]
+    fn to_unicode_usecmap_falls_back_to_adobe_collection() {
+        use lopdf::ToUnicodeCMap;
+
+        // `/Adobe-Japan1-UCS2 usecmap` supplies CID -> Unicode for codes the
+        // bf sections omit; explicit entries still win (pdfium
+        // cpdf_tounicodemap.cpp:50-63,154-173).
+        let data = br#"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CMapName /Adobe-Identity-UCS def
+/CMapType 2 def
+/Adobe-Japan1-UCS2 usecmap
+1 begincodespacerange
+<0000> <FFFF>
+endcodespacerange
+1 beginbfchar
+<1ED3> <0041>
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end"#;
+
+        let cmap = ToUnicodeCMap::parse(data.to_vec()).expect("parse");
+        // CID 7891 is overridden by the explicit bfchar.
+        assert_eq!(cmap.get(0x1ED3, 2), Some(vec![0x0041]));
+        // CID 982 is not in the bf sections and resolves through Japan1.
+        assert_eq!(cmap.get(0x03D6, 2), Some(vec![0x30DA]));
+        // Codespace membership still gates decoding, and the fallback fills
+        // the resulting text.
+        assert_eq!(cmap.get(0x03D6, 2), Some(vec![0x30DA]));
+    }
+
+    #[test]
     fn short_or_mis_padded_aes_data_is_not_fatal() {
         use crate::lopdf::encryption::crypt_filters::{Aes128CryptFilter, CryptFilter};
 
