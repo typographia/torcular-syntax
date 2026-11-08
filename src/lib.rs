@@ -227,6 +227,88 @@ mod tests {
     }
 
     #[test]
+    fn standard_handler_probes_and_tags_permissions() {
+        use lopdf::{dictionary, EncryptionState, EncryptionVersion, Permissions};
+
+        fn encrypted(user_password: &str) -> Vec<u8> {
+            let mut document = Document::new();
+            let pages_id = document.new_object_id();
+            let page_id = document.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+            });
+            document.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Kids" => vec![Object::Reference(page_id)],
+                    "Count" => 1,
+                }),
+            );
+            let catalog_id = document.add_object(dictionary! {
+                "Type" => "Catalog",
+                "Pages" => pages_id,
+            });
+            document.trailer.set("Root", catalog_id);
+            document.trailer.set(
+                "ID",
+                vec![
+                    Object::string_literal(b"0123456789abcdef".to_vec()),
+                    Object::string_literal(b"0123456789abcdef".to_vec()),
+                ],
+            );
+            let state = EncryptionState::try_from(EncryptionVersion::V2 {
+                document: &document,
+                owner_password: "owner",
+                user_password,
+                key_length: 128,
+                permissions: Permissions::PRINTABLE,
+            })
+            .expect("encryption state");
+            document.encrypt(&state).expect("encrypt");
+            let mut bytes = Vec::new();
+            document.save_to(&mut bytes).expect("save");
+            bytes
+        }
+
+        // The empty credential is tried as the user password only, and the
+        // standard handler normalises /P (pdfium GetPermissions,
+        // cpdf_security_handler.cpp:213-233,467-497).
+        let file = PdfFile::from_bytes(encrypted(""));
+        let document = file.document().expect("empty user password decrypts");
+        let state = document.encryption_state.as_ref().expect("state");
+        assert!(!state.is_owner_authenticated());
+        assert_eq!(state.permissions().bits(), 0xffff_f0c4);
+
+        // With a non-empty user password the empty credential opens nothing,
+        // and the owner password is never accepted when empty.
+        let file = PdfFile::from_bytes(encrypted("secret"));
+        let locked = file.document().expect("locked document loads");
+        assert!(locked.is_encrypted());
+        assert!(locked.authenticate_password("").is_err());
+        assert!(locked.authenticate_user_password("").is_err());
+        assert!(locked.authenticate_owner_password("").is_err());
+        assert!(locked.authenticate_user_password("secret").is_ok());
+        assert!(locked.authenticate_owner_password("owner").is_ok());
+        assert!(locked.authenticate_password("owner").is_ok());
+
+        let owner = file.document_with_password(Some("owner")).expect("owner");
+        let state = owner.encryption_state.as_ref().expect("state");
+        assert!(state.is_owner_authenticated());
+        // Granting every permission is 0xFFFFFFFF before the standard-handler
+        // reserved-bit mask, which clears bits 0-1 again (pdfium
+        // GetPermissions, cpdf_security_handler.cpp:222-233).
+        assert_eq!(state.permissions().bits(), 0xffff_fffc);
+
+        let user = file
+            .document_with_password(Some("secret"))
+            .expect("user password");
+        let state = user.encryption_state.as_ref().expect("state");
+        assert!(!state.is_owner_authenticated());
+        assert_eq!(state.permissions().bits(), 0xffff_f0c4);
+    }
+
+    #[test]
     fn trailer_without_size_is_used_before_scanning_stream_payload() {
         // `/Size` is required, but some writers omit it.  A full-file scan
         // would find the fake `trailer` inside object 3's stream and use its
