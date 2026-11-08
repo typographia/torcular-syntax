@@ -1073,6 +1073,291 @@ end"#;
         assert!(loaded.catalog().is_ok());
     }
     #[test]
+    fn incremental_offsets_share_the_header_base() {
+        use crate::lopdf::dictionary;
+        use crate::lopdf::IncrementalDocument;
+
+        // Junk before `%PDF-`.  Every reader keeps cross-reference offsets
+        // relative to the header (pdfium GetHeaderOffset, pdf.js
+        // `stream.start`), so the appended section must count from there too.
+        let junk = b"JUNK-PREFIX-".repeat(11);
+        let header = "%PDF-1.4\n";
+        let objects = [
+            "1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n",
+            "2 0 obj\n<</Type/Pages/Kids[]/Count 0>>\nendobj\n",
+            "3 0 obj\n<</Type/X>>\nendobj\n",
+        ];
+        let mut pdf = junk.clone();
+        pdf.extend_from_slice(header.as_bytes());
+        let header_base = pdf.len() - header.len();
+        assert_eq!(header_base, junk.len());
+        let mut offsets = Vec::new();
+        for object in objects {
+            offsets.push(pdf.len() - header_base);
+            pdf.extend_from_slice(object.as_bytes());
+        }
+        let xref_offset = pdf.len() - header_base;
+        pdf.extend_from_slice(b"xref\n0 4\n0000000000 65535 f \n");
+        for offset in &offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(b"trailer\n<</Root 1 0 R/Size 4>>\nstartxref\n");
+        pdf.extend_from_slice(format!("{xref_offset}\n%%EOF\n").as_bytes());
+
+        let file = PdfFile::from_bytes(pdf);
+        let document = file.document().expect("junk-prefixed document loads");
+        assert_eq!(document.xref_start, xref_offset);
+
+        let mut incremental = IncrementalDocument::create_from(file.bytes.clone(), document);
+        incremental.new_document.objects.insert(
+            (3, 0),
+            Object::Dictionary(dictionary! { "Type" => "X", "Appended" => true }),
+        );
+        let mut output = Vec::new();
+        incremental.save_to(&mut output).expect("incremental save");
+
+        // The new `startxref` is at the last `xref` keyword, counted from the
+        // header rather than from the physical start of the file.
+        let last_xref = output
+            .windows(6)
+            .rposition(|window| window == b"\nxref\n")
+            .map(|position| position + 1)
+            .expect("appended xref section");
+        let startxref_pos = output
+            .windows(9)
+            .rposition(|window| window == b"startxref")
+            .expect("startxref")
+            + 9;
+        let startxref: usize = output[startxref_pos..]
+            .iter()
+            .skip_while(|byte| !byte.is_ascii_digit())
+            .take_while(|byte| byte.is_ascii_digit())
+            .fold(0usize, |value, digit| value * 10 + (digit - b'0') as usize);
+        assert_eq!(
+            startxref,
+            last_xref - junk.len(),
+            "startxref is header-relative"
+        );
+
+        // /Prev points at the original section with the same base.
+        let prev_pos = output[last_xref..]
+            .windows(6)
+            .position(|window| window == b"/Prev ")
+            .map(|position| last_xref + position + 6)
+            .expect("/Prev");
+        let prev: usize = output[prev_pos..]
+            .iter()
+            .skip_while(|byte| !byte.is_ascii_digit())
+            .take_while(|byte| byte.is_ascii_digit())
+            .fold(0usize, |value, digit| value * 10 + (digit - b'0') as usize);
+        assert_eq!(prev, xref_offset, "/Prev is header-relative");
+
+        // The result resolves both revisions without falling back to scanning.
+        let loaded = PdfFile::from_bytes(output)
+            .document()
+            .expect("appended document loads");
+        assert_eq!(loaded.xref_start, startxref);
+        assert!(loaded.catalog().is_ok());
+        assert!(loaded.get_object((1, 0)).is_ok());
+        assert!(loaded
+            .get_object((3, 0))
+            .expect("appended object")
+            .as_dict()
+            .expect("dictionary")
+            .get(b"Appended")
+            .expect("appended key")
+            .as_bool()
+            .expect("boolean"));
+    }
+
+    #[test]
+    fn incremental_save_refuses_a_reconstructed_xref() {
+        use crate::lopdf::IncrementalDocument;
+
+        // Readable objects but no readable cross-reference table: the reader
+        // rebuilds the table by scanning and records `xref_start == 0`.  An
+        // append would have no section to point `/Prev` at, so it must fail
+        // rather than silently drop every unchanged object.
+        let objects = [
+            "1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n",
+            "2 0 obj\n<</Type/Pages/Kids[]/Count 0>>\nendobj\n",
+        ];
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        for object in objects {
+            pdf.extend_from_slice(object.as_bytes());
+        }
+        pdf.extend_from_slice(b"trailer\n<</Root 1 0 R/Size 3>>\nstartxref\n999999\n%%EOF\n");
+
+        let file = PdfFile::from_bytes(pdf);
+        let document = file.document().expect("recovered document");
+        assert_eq!(document.xref_start, 0);
+
+        let mut incremental = IncrementalDocument::create_from(file.bytes.clone(), document);
+        incremental
+            .new_document
+            .objects
+            .insert((3, 0), Object::Dictionary(Dictionary::new()));
+        let mut output = Vec::new();
+        let error = incremental
+            .save_to(&mut output)
+            .expect_err("incremental save of a reconstructed document is refused");
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn filter_chains_stop_at_image_codecs() {
+        use crate::lopdf::dictionary;
+        use crate::lopdf::DecompressError;
+
+        // The terminal codec is left to the renderer: the bytes handed back
+        // are those after the basic decoders (pdfium PDF_DataDecode returns
+        // the image encoding with the decoded prefix).
+        let stream = Stream::new(
+            dictionary! {
+                "Filter" => vec![
+                    Object::Name(b"ASCIIHexDecode".to_vec()),
+                    Object::Name(b"DCTDecode".to_vec()),
+                ],
+            },
+            b"4A504547>".to_vec(),
+        );
+        assert_eq!(stream.decompressed_before_image_filter().unwrap(), b"JPEG");
+        assert_eq!(stream.get_plain_content().unwrap(), b"JPEG");
+
+        // Flate before the image codec still runs.
+        let mut stream = Stream::new(dictionary! {}, b"JPEGPAYLOAD".repeat(20));
+        stream.compress().expect("compress fixture");
+        stream.dict.set(
+            "Filter",
+            vec![
+                Object::Name(b"FlateDecode".to_vec()),
+                Object::Name(b"DCTDecode".to_vec()),
+            ],
+        );
+        assert_eq!(
+            stream.decompressed_before_image_filter().unwrap(),
+            b"JPEGPAYLOAD".repeat(20)
+        );
+
+        // An image codec is terminal.  A decoder after it cannot be applied
+        // to compressed image bytes, matching pdfium's
+        // ValidateDecoderPipeline (fpdf_parser_decode.cpp:80-113).
+        let stream = Stream::new(
+            dictionary! {
+                "Filter" => vec![
+                    Object::Name(b"DCTDecode".to_vec()),
+                    Object::Name(b"FlateDecode".to_vec()),
+                ],
+            },
+            b"JPEG".to_vec(),
+        );
+        assert!(matches!(
+            stream.decompressed_content(),
+            Err(Error::Decompress(DecompressError::FilterChain(_)))
+        ));
+        assert!(matches!(
+            stream.decompressed_before_image_filter(),
+            Err(Error::Decompress(DecompressError::FilterChain(_)))
+        ));
+
+        // An unknown terminal name is treated like an image codec: decoding
+        // stops and the bytes decoded so far are returned (pdfium assumes an
+        // unknown decoder is an image decoder).
+        let payload = b"IMAGE PAYLOAD ".repeat(20);
+        let mut stream = Stream::new(dictionary! {}, payload.clone());
+        stream.compress().expect("compress fixture"); // sets /Filter /FlateDecode
+        stream.dict.set(
+            "Filter",
+            vec![
+                Object::Name(b"FlateDecode".to_vec()),
+                Object::Name(b"MysteryDecode".to_vec()),
+            ],
+        );
+        assert_eq!(stream.get_plain_content().unwrap(), payload);
+
+        // The in-place decoder must not drop an image codec from /Filter:
+        // an image stream is left untouched and still decodes on demand.
+        let mut stream = Stream::new(
+            dictionary! {
+                "Filter" => Object::Array(vec![Object::Name(b"DCTDecode".to_vec())]),
+            },
+            b"JPEG".to_vec(),
+        );
+        assert!(stream.decompress().is_err());
+        assert_eq!(stream.filters().unwrap(), vec![&b"DCTDecode"[..]]);
+        assert_eq!(stream.content, b"JPEG");
+    }
+
+    #[test]
+    fn predictors_are_bounded_and_validated() {
+        use crate::lopdf::dictionary;
+        use crate::lopdf::DecompressError;
+
+        fn params(predictor: i64, columns: i64, colors: i64, bits: i64) -> Dictionary {
+            let mut params = Dictionary::new();
+            params.set("Predictor", predictor);
+            params.set("Columns", columns);
+            params.set("Colors", colors);
+            params.set("BitsPerComponent", bits);
+            params
+        }
+
+        // A Flate stream whose `/DecodeParms` is the dictionary under test.
+        // `compress` only writes `/Filter` when the data shrinks, and the
+        // repeated payload guarantees that.
+        fn flate_with_params(params: Dictionary) -> Stream {
+            let mut stream = Stream::new(dictionary! {}, b"predictor payload ".repeat(20));
+            stream.compress().expect("compress fixture");
+            stream.dict.set("DecodeParms", Object::Dictionary(params));
+            stream
+        }
+
+        // Negative parameters are rejected, not clamped to one (pdfium
+        // GetAndCheckDecodeParams).
+        for (predictor, columns, colors, bits) in
+            [(2, -1, 1, 8), (2, 1, -1, 8), (2, 1, 1, -8), (12, 1, -1, 8)]
+        {
+            let stream = flate_with_params(params(predictor, columns, colors, bits));
+            assert!(
+                matches!(
+                    stream.get_plain_content(),
+                    Err(Error::Decompress(DecompressError::Predictor(_)))
+                ),
+                "predictor {predictor} params {columns}/{colors}/{bits}"
+            );
+        }
+
+        // Unknown predictors are unsupported rather than silently ignored
+        // (pdf.js predictor_stream.js:31-33).
+        for predictor in [3, 9, 16, 255] {
+            let stream = flate_with_params(params(predictor, 2, 1, 8));
+            assert!(
+                matches!(
+                    stream.get_plain_content(),
+                    Err(Error::Decompress(DecompressError::Predictor(_)))
+                ),
+                "predictor {predictor}"
+            );
+        }
+
+        // Predictor 1 (and 0 or less) means no prediction, as in pdf.js.
+        for predictor in [0, 1, -1] {
+            let stream = flate_with_params(params(predictor, 1, 1, 8));
+            assert_eq!(
+                stream.get_plain_content().unwrap(),
+                b"predictor payload ".repeat(20),
+                "predictor {predictor}"
+            );
+        }
+
+        // A row wider than the decoded data is rejected before sizing the two
+        // row buffers; `/Columns` can otherwise request gigabytes per row.
+        let stream = flate_with_params(params(12, 1_000_000_000, 1, 8));
+        assert!(stream.get_plain_content().is_err());
+    }
+
+    #[test]
     fn signature_contents_are_never_encrypted_or_decrypted() {
         use crate::lopdf::dictionary;
         use crate::lopdf::encryption::{
