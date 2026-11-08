@@ -382,7 +382,7 @@ mod tests {
         // Direct merge: a newer free entry shadows an older live one, while
         // a higher generation beats a lower one.
         let mut newer = Xref::new(0, XrefType::CrossReferenceTable);
-        newer.insert(7, XrefEntry::Free);
+        newer.insert(7, XrefEntry::Free { generation: 0 });
         newer.insert(
             8,
             XrefEntry::Normal {
@@ -406,7 +406,10 @@ mod tests {
             },
         );
         newer.merge(older);
-        assert!(matches!(newer.get(7), Some(XrefEntry::Free)));
+        assert!(matches!(
+            newer.get(7),
+            Some(XrefEntry::Free { generation: 0 })
+        ));
         assert!(matches!(
             newer.get(8),
             Some(XrefEntry::Normal {
@@ -485,5 +488,46 @@ mod tests {
             .expect("recovered document");
         assert!(document.catalog().is_ok());
         assert_eq!(document.get_pages().len(), 0);
+    }
+    #[test]
+    fn incremental_removal_writes_a_free_entry() {
+        use crate::lopdf::xref::XrefEntry;
+        use crate::lopdf::IncrementalDocument;
+
+        let header = "%PDF-1.4\n";
+        let objects = [
+            "1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n",
+            "2 0 obj\n<</Type/Pages/Kids[]/Count 0>>\nendobj\n",
+            "3 0 obj\n<</Type/X>>\nendobj\n",
+        ];
+        let mut pdf = header.as_bytes().to_vec();
+        let mut offsets = Vec::new();
+        for object in objects {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(object.as_bytes());
+        }
+        let xref_offset = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 4\n0000000000 65535 f \n");
+        for offset in &offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(b"trailer\n<</Root 1 0 R/Size 4>>\nstartxref\n");
+        pdf.extend_from_slice(format!("{xref_offset}\n%%EOF\n").as_bytes());
+
+        let file = PdfFile::from_bytes(pdf);
+        let document = file.document().expect("document");
+        assert!(document.get_object((3, 0)).is_ok());
+        let mut incremental = IncrementalDocument::create_from(file.bytes.clone(), document);
+        incremental.delete_object((3, 0));
+        let mut output = Vec::new();
+        incremental.save_to(&mut output).expect("incremental save");
+
+        let loaded = PdfFile::from_bytes(output).document().expect("reloaded");
+        assert!(loaded.get_object((3, 0)).is_err());
+        assert!(matches!(
+            loaded.reference_table.get(3),
+            Some(XrefEntry::Free { generation: 1 })
+        ));
+        assert!(loaded.catalog().is_ok());
     }
 }
