@@ -1491,4 +1491,154 @@ end"#;
         );
         assert_eq!(dict.get(b"Reason").unwrap().as_str().unwrap(), b"hello");
     }
+
+    /// A truncated producer may declare more `/Index` entries than the decoded
+    /// xref-stream body holds. Complete records still resolve; the cut-off
+    /// final record is dropped (pdfium leaves that object unresolved) instead
+    /// of rejecting the whole file.
+    #[test]
+    fn a_truncated_xref_stream_keeps_complete_entries() {
+        use lopdf::xref::{decode_xref_stream, XrefEntry};
+        use lopdf::{dictionary, Object, Stream};
+
+        let dict = dictionary! {
+            "Size" => Object::Integer(3),
+            "W" => vec![Object::Integer(1), Object::Integer(3), Object::Integer(2)],
+            "Index" => vec![Object::Integer(0), Object::Integer(3)],
+        };
+        let content = vec![
+            1, 0, 0, 9, 0, 0, // object 0: offset 9, generation 0
+            1, 0, 0, 20, 0, 1, // object 1: offset 20, generation 1
+            1, 0, 0, 30, // object 2: only 4 of the 6 bytes it needs
+        ];
+        let (xref, _) = decode_xref_stream(Stream::new(dict, content)).unwrap();
+        assert!(matches!(
+            xref.get(0),
+            Some(XrefEntry::Normal {
+                offset: 9,
+                generation: 0
+            })
+        ));
+        assert!(matches!(
+            xref.get(1),
+            Some(XrefEntry::Normal {
+                offset: 20,
+                generation: 1
+            })
+        ));
+        assert!(xref.get(2).is_none());
+    }
+
+    /// The last predictor row of a cross-reference stream may be cut short.
+    /// The bytes that are present decode, matching pdfium's PngPredictor,
+    /// which sizes its last output row from the remainder; the partial record
+    /// that results is then dropped or resolved by the xref reader.
+    #[test]
+    fn a_truncated_predictor_row_is_decoded() {
+        use lopdf::filters::png::decode_frame;
+
+        let mut content = Vec::new();
+        content.push(0);
+        content.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7]);
+        content.push(0);
+        content.extend_from_slice(&[8, 9, 10, 11, 12, 13, 14]);
+        // A valid Up row whose payload is cut short: three bytes remain.
+        content.extend_from_slice(&[2, 0xAA, 0xAA, 0xAA]);
+        let mut expected = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+        expected.extend_from_slice(&[0xAA + 8, 0xAA + 9, 0xAA + 10]);
+        assert_eq!(decode_frame(&content, 1, 7).unwrap(), expected);
+    }
+
+    /// A file with no usable cross-reference table is rebuilt from
+    /// `N G obj` headers. Damaged producers concatenate objects
+    /// (`endobj 2 0 obj`, `>>2 0 obj`) without a line break, so the scan
+    /// must accept a header anywhere a token can start, and a comment
+    /// between `trailer` and its dictionary is whitespace.
+    #[test]
+    fn recovery_scans_concatenated_objects_and_commented_trailers() {
+        let bytes = b"%PDF-1.4\n\
+1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[\
+<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]>>]/Count 1>>endobj\n\
+xref % no entries provided\n\
+trailer % The trailer part.\n\
+<</Size 3/Root 1 0 R>>\n\
+startxref\n0\n%%EOF\n";
+        let document = lopdf::Document::load_mem(bytes).unwrap();
+        assert_eq!(document.get_pages().len(), 1);
+    }
+
+    /// A stream with no `endstream` and no `/Length` is bounded at its
+    /// `endobj`; the bytes after it (including the trailer) stay reachable
+    /// and a fake `stream` inside the binary payload cannot swallow them.
+    #[test]
+    fn recovery_bounds_an_unterminated_stream_at_endobj() {
+        let bytes = b"%PDF-1.4\n\
+1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Kids[\
+<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]>>]/Count 1>>endobj \
+3 0 obj<</Subtype/Image>>stream\n(binary content\nendobj\n\
+trailer<</Size 4/Root 1 0 R>>\n%%EOF\n";
+        let document = lopdf::Document::load_mem(bytes).unwrap();
+        assert_eq!(document.get_pages().len(), 1);
+    }
+
+    /// When `/V` is 4+ and `/StmF` and `/StrF` are `/Identity`, pdfium accepts
+    /// the document without a password check (`OnInit` returns true when the
+    /// cipher is `kNone`): content and strings are plaintext, only `/EFF`
+    /// embedded files are encrypted.  A file with real `/O` and `/U` values
+    /// therefore still loads, and still counts as encrypted for writing.
+    #[test]
+    fn identity_crypt_filters_load_without_a_password() {
+        let bytes = b"%PDF-1.7\n\
+1 0 obj<</Type/Catalog/Pages 3 0 R>>endobj \
+3 0 obj<</Type/Pages/Kids[4 0 R]/Count 1>>endobj \
+4 0 obj<</Type/Page/Parent 3 0 R/MediaBox[0 0 100 100]>>endobj \
+5 0 obj<</Filter/Standard/V 4/R 4/Length 128\
+/CF<</StdCF<</CFM/AESV2/Length 16>>>>\
+/StmF/Identity/StrF/Identity\
+/O<0000000000000000000000000000000000000000000000000000000000000000>\
+/U<1111111111111111111111111111111111111111111111111111111111111111>\
+/P -1028>>endobj\n\
+trailer<</Size 6/Root 1 0 R/Encrypt 5 0 R>>\n%%EOF\n";
+        let document = lopdf::Document::load_mem(bytes).unwrap();
+        assert_eq!(document.get_pages().len(), 1);
+        assert!(document.was_encrypted());
+        // The /Encrypt dictionary is stripped after load, so a plain write
+        // would lose it; the writer still refuses via `was_encrypted`.
+        assert!(!document.is_encrypted());
+    }
+
+    /// A stray `(` that never closes must not be treated as a string: doing so
+    /// would hide every later object, including an appended revision that
+    /// supersedes an earlier one (pdf.js renders the later `XXXX` object in
+    /// `1m_same_xxxx.pdf`).
+    #[test]
+    fn an_unterminated_string_does_not_hide_later_revisions() {
+        let bytes = b"%PDF-1.4\n\
+1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj \
+2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj \
+3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]>>endobj \
+4 0 obj<</Resources 57a ((\n\
+3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj \
+trailer<</Root 1 0 R>>\n%%EOF\n";
+        let document = lopdf::Document::load_mem(bytes).unwrap();
+        let page = document
+            .get_object((3, 0))
+            .and_then(lopdf::Object::as_dict)
+            .unwrap();
+        let media = page.get(b"MediaBox").unwrap().as_array().unwrap();
+        assert_eq!(media.first().unwrap().as_i64().unwrap(), 0);
+        assert_eq!(media.get(2).unwrap().as_i64().unwrap(), 200);
+    }
+
+    /// A missing `]` closes the array at the enclosing `>>` without consuming
+    /// it, as pdfium's loose object parser does, so the page tree survives.
+    #[test]
+    fn a_missing_array_bracket_ends_at_the_dictionary_close() {
+        let bytes = b"%PDF-1.4\n\
+1 0 obj<</Pages 3 0 R>>endobj 3 0 obj<</Kids[4 0 R>>endobj \
+4 0 obj<</Contents 6 0 R/Resources 7 0 R>>endobj \
+trailer<</Root 1 0 R>>\n%%EOF\n";
+        let document = lopdf::Document::load_mem(bytes).unwrap();
+        assert_eq!(document.get_pages().len(), 1);
+    }
 }
