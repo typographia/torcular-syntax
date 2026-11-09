@@ -1533,7 +1533,7 @@ end"#;
         let mut bytes = Vec::new();
         source.save_to(&mut bytes).unwrap();
 
-        let reader = Reader::owned_with_options(bytes, LoadOptions::default())
+        let mut reader = Reader::owned_with_options(bytes, LoadOptions::default())
             .read_shell()
             .unwrap();
         assert_eq!(reader.document.get_pages().len(), 1);
@@ -1543,6 +1543,159 @@ end"#;
             .unwrap();
         assert!(content.as_stream().is_ok());
         assert!(!reader.document.objects.contains_key(&font_id));
+    }
+
+    /// A range source is asked for the header, the cross-reference tail, the
+    /// page-tree shell and (on demand) one content stream — not for an unused
+    /// half-megabyte object in the middle of the file.
+    #[test]
+    fn a_range_source_fetches_only_the_shell_and_requested_objects() {
+        use lopdf::{
+            dictionary, Document as LopdfDocument, LoadOptions, Object, RangeSource, Reader, Stream,
+        };
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Debug)]
+        struct RecordingSource {
+            bytes: Vec<u8>,
+            reads: Arc<Mutex<Vec<(usize, usize)>>>,
+        }
+
+        impl RangeSource for RecordingSource {
+            fn len(&self) -> usize {
+                self.bytes.len()
+            }
+
+            fn read(&self, offset: usize, len: usize) -> std::result::Result<Vec<u8>, String> {
+                let end = offset.checked_add(len).ok_or("range overflow")?;
+                self.reads.lock().unwrap().push((offset, end));
+                self.bytes
+                    .get(offset..end)
+                    .map(<[u8]>::to_vec)
+                    .ok_or_else(|| format!("read {offset}..{end} past {}", self.bytes.len()))
+            }
+        }
+
+        let mut source = LopdfDocument::new();
+        let pages_id = source.new_object_id();
+        let font_id = source.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let content_id = source.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 12 Tf 10 20 Td (hi) Tj ET".to_vec(),
+        ));
+        let page_id = source.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+            "Contents" => Object::Reference(content_id),
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => Object::Reference(font_id) },
+            },
+        });
+        source.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = source.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        // Never referenced: a lazy reader must not pull it in.
+        let unused_id = source.add_object(Stream::new(dictionary! {}, vec![0u8; 512 * 1024]));
+        source.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        source.save_to(&mut bytes).unwrap();
+
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let recording = RecordingSource {
+            bytes: bytes.clone(),
+            reads: Arc::clone(&reads),
+        };
+        let mut reader = Reader::with_range_source(Box::new(recording), LoadOptions::default())
+            .read_shell()
+            .unwrap();
+        assert_eq!(reader.document.get_pages().len(), 1);
+        assert!(!reader.document.objects.contains_key(&unused_id));
+
+        let content = reader
+            .get_object(content_id, &mut std::collections::HashSet::new())
+            .unwrap();
+        assert_eq!(
+            content.as_stream().unwrap().content,
+            b"BT /F1 12 Tf 10 20 Td (hi) Tj ET"
+        );
+
+        let fetched: usize = reads
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(start, end)| end - start)
+            .sum();
+        assert!(
+            fetched < bytes.len() / 2,
+            "range reader fetched {fetched} of {} bytes",
+            bytes.len()
+        );
+    }
+
+    /// A shell document holds only the page tree, so its object count is a
+    /// poor iteration bound; repeated page leaves must still be counted the
+    /// same way the eager loader counts them (pdfium bug_680376 shape).
+    #[test]
+    fn repeated_page_leaves_survive_shell_loading() {
+        use lopdf::{dictionary, Document as LopdfDocument, LoadOptions, Object, Reader, Stream};
+
+        let mut source = LopdfDocument::new();
+        let pages_id = source.new_object_id();
+        let node_id = source.new_object_id();
+        let content_id = source.add_object(Stream::new(dictionary! {}, Vec::new()));
+        let page_id = source.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => node_id,
+            "Contents" => Object::Reference(content_id),
+        });
+        source.objects.insert(
+            node_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Parent" => pages_id,
+                "Count" => 3,
+                "Kids" => vec![
+                    Object::Reference(page_id),
+                    Object::Reference(page_id),
+                    Object::Reference(page_id),
+                ],
+            }),
+        );
+        source.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(node_id)],
+                "Count" => 3,
+            }),
+        );
+        let catalog_id = source.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        source.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        source.save_to(&mut bytes).unwrap();
+
+        let eager = LopdfDocument::load_mem(&bytes).unwrap();
+        assert_eq!(eager.get_pages().len(), 3);
+        let shell = Reader::owned_with_options(bytes, LoadOptions::default())
+            .read_shell()
+            .unwrap();
+        assert_eq!(shell.document.get_pages().len(), 3);
     }
 
     /// A truncated producer may declare more `/Index` entries than the decoded
