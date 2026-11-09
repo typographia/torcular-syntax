@@ -1612,6 +1612,7 @@ end"#;
         source.trailer.set("Root", catalog_id);
         let mut bytes = Vec::new();
         source.save_to(&mut bytes).unwrap();
+        let total = bytes.len();
 
         let reads = Arc::new(Mutex::new(Vec::new()));
         let recording = RecordingSource {
@@ -1631,6 +1632,14 @@ end"#;
             content.as_stream().unwrap().content,
             b"BT /F1 12 Tf 10 20 Td (hi) Tj ET"
         );
+
+        // The wasm-side buffer is a parse window, not the file: mostly zeros
+        // for a padded file must never be materialised.
+        let (file_bytes, fetched_bytes, window_bytes) = reader.range_stats();
+        assert_eq!(file_bytes, total);
+        assert!(fetched_bytes < total / 2);
+        assert!(window_bytes < total / 2);
+        assert!(reader.is_sparse());
 
         let fetched: usize = reads
             .lock()
