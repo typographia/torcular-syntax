@@ -1492,6 +1492,59 @@ end"#;
         assert_eq!(dict.get(b"Reason").unwrap().as_str().unwrap(), b"hello");
     }
 
+    /// The shell reader resolves the page tree but leaves content and
+    /// resources unmaterialised; `get_object` fetches them by xref on demand.
+    #[test]
+    fn shell_reader_loads_content_on_demand() {
+        use lopdf::{dictionary, Document as LopdfDocument, LoadOptions, Object, Reader, Stream};
+
+        let mut source = LopdfDocument::new();
+        let pages_id = source.new_object_id();
+        let font_id = source.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let content_id = source.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 12 Tf 10 20 Td (hi) Tj ET".to_vec(),
+        ));
+        let page_id = source.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+            "Contents" => Object::Reference(content_id),
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => Object::Reference(font_id) },
+            },
+        });
+        source.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = source.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        source.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        source.save_to(&mut bytes).unwrap();
+
+        let reader = Reader::owned_with_options(bytes, LoadOptions::default())
+            .read_shell()
+            .unwrap();
+        assert_eq!(reader.document.get_pages().len(), 1);
+        assert!(!reader.document.objects.contains_key(&content_id));
+        let content = reader
+            .get_object(content_id, &mut std::collections::HashSet::new())
+            .unwrap();
+        assert!(content.as_stream().is_ok());
+        assert!(!reader.document.objects.contains_key(&font_id));
+    }
+
     /// A truncated producer may declare more `/Index` entries than the decoded
     /// xref-stream body holds. Complete records still resolve; the cut-off
     /// final record is dropped (pdfium leaves that object unresolved) instead
