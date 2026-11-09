@@ -1657,6 +1657,20 @@ end"#;
     /// A shell document holds only the page tree, so its object count is a
     /// poor iteration bound; repeated page leaves must still be counted the
     /// same way the eager loader counts them (pdfium bug_680376 shape).
+    /// A file with no `startxref`, no `xref`, and no `%%EOF` — just objects
+    /// and a `trailer` — must be recovered by scanning (pdfium
+    /// bug_1327884 fixture).  The reconstruction path must handle a
+    /// malformed dict (`<</>`) and a stream with no `endstream`.
+    #[test]
+    fn reconstructs_without_startxref_or_eof() {
+        use lopdf::{Document as LopdfDocument, Object};
+
+        let bytes = b"%PDF\n1 0 obj<</Pages 2 0 R/AcroForm<</XFA 30 0 R>>>>2 0 obj<</>\n30 0 obj<<>>stream\n<xdp/>\nendobj\ntrailer<</Root 1 0 R>>";
+        let document = LopdfDocument::load_mem(bytes).unwrap();
+        assert_eq!(document.get_pages().len(), 0); // no page tree, but the load succeeds
+        assert!(document.trailer.get(b"Root").is_ok());
+    }
+
     #[test]
     fn repeated_page_leaves_survive_shell_loading() {
         use lopdf::{dictionary, Document as LopdfDocument, LoadOptions, Object, Reader, Stream};
