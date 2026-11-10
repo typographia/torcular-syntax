@@ -879,12 +879,17 @@ mod tests {
         assert!(document.catalog().is_ok());
     }
     #[test]
-    fn malformed_to_unicode_section_drops_only_that_section() {
+    fn miscounted_to_unicode_sections_keep_their_entries() {
         use lopdf::ToUnicodeCMap;
 
-        // The middle bfrange declares two entries but contains one; pdfium
-        // drops that whole section and keeps the bfchar sections around it
-        // (cpdf_tounicodemap.cpp:180-259).
+        // The middle bfrange declares two entries but contains one line.
+        // The declared count is a producer hint, not a gate: pdf.js reads
+        // every entry until the end keyword (CMap.js bfchar/bfrange loops),
+        // and pdfium's strict count check fails the painted content on
+        // issue9949.pdf — its text layer keeps raw subset codes
+        // ('0SVIQ MTWYQ') where the ToUnicode it drops plainly maps them to
+        // 'Lorem ipsum'.  Malformed LINES still drop their section; a
+        // mis-COUNTED one keeps everything that parses.
         let data = br#"/CIDInit /ProcSet findresource begin
 12 dict begin
 begincmap
@@ -910,8 +915,9 @@ end"#;
         let cmap = ToUnicodeCMap::parse(data.to_vec()).expect("tolerant parse");
         assert_eq!(cmap.get(0x41, 2), Some(vec![0x0058]));
         assert_eq!(cmap.get(0x42, 2), Some(vec![0x0059]));
-        assert_eq!(cmap.get(0x10, 2), None, "dropped section left no entry");
-        assert_eq!(cmap.get(0x11, 2), None);
+        // The miscounted bfrange still maps its range line.
+        assert_eq!(cmap.get(0x10, 2), Some(vec![0x0061]));
+        assert_eq!(cmap.get(0x11, 2), Some(vec![0x0062]));
     }
 
     #[test]
