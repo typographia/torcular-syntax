@@ -14,7 +14,7 @@ pub use lazy::LazyDocument;
 pub use lopdf;
 pub use lopdf::{
     Dictionary, Document, Error, IncrementalDocument, LoadOptions, Object, ObjectId, PdfName,
-    Result, SaveOptions, Stream,
+    PdfString, Result, SaveOptions, Stream,
 };
 
 /// The PDF version declared in the header, e.g. `"1.7"` or `"2.0"`.
@@ -1614,7 +1614,7 @@ end"#;
         let raw_contents: [u8; 16] = *b"0123456789ABCDEF";
         let mut object = Object::Dictionary(dictionary! {
             "Type" => "Sig",
-            "Contents" => Object::String(raw_contents.to_vec(), crate::lopdf::StringFormat::Hexadecimal),
+            "Contents" => Object::String(raw_contents.to_vec().into(), crate::lopdf::StringFormat::Hexadecimal),
             "Reason" => Object::string_literal(b"hello".to_vec()),
         });
         let id = (5, 0);
