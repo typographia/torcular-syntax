@@ -380,6 +380,23 @@ mod tests {
     }
 
     #[test]
+    fn content_real_parser_matches_standard_float_parsing() {
+        let content = lopdf::content::Content::decode(
+            b"1.5 -1.5-5 0.00-4142502 0.99999994 0.123456789012345678 cm",
+        )
+        .unwrap();
+        let operands = &content.operations[0].operands;
+        assert_eq!(operands[0].as_float().unwrap(), 1.5);
+        assert_eq!(operands[1].as_float().unwrap(), -1.55);
+        assert_eq!(operands[2].as_float().unwrap(), 0.004142502);
+        assert_eq!(operands[3].as_float().unwrap(), 0.99999994);
+        assert_eq!(
+            operands[4].as_float().unwrap(),
+            "0.123456789012345678".parse::<f32>().unwrap()
+        );
+    }
+
+    #[test]
     fn large_repeated_dictionaries_are_interned_and_copy_on_write() {
         use lopdf::dictionary;
         let big = || {
