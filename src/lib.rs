@@ -97,6 +97,7 @@ impl PdfFile {
             &self.bytes,
             LoadOptions {
                 max_decompressed_size: Some(DEFAULT_MAX_DECOMPRESSED_SIZE),
+                intern_dictionaries: true,
                 ..LoadOptions::default()
             },
         )
@@ -127,6 +128,7 @@ impl PdfFile {
             Some(password) => {
                 let mut options = LoadOptions::with_password(password);
                 options.max_decompressed_size = Some(DEFAULT_MAX_DECOMPRESSED_SIZE);
+                options.intern_dictionaries = true;
                 Document::load_mem_with_options(&self.bytes, options)
             }
             None => {
@@ -372,6 +374,121 @@ mod tests {
         let state = user.encryption_state.as_ref().expect("state");
         assert!(!state.is_owner_authenticated());
         assert_eq!(state.permissions().bits(), 0xffff_f0c4);
+    }
+
+    #[test]
+    fn large_repeated_dictionaries_are_interned_and_copy_on_write() {
+        use lopdf::dictionary;
+        let big = || {
+            let mut dict = Dictionary::new();
+            for index in 0..24 {
+                dict.set(
+                    format!("State{index}").into_bytes(),
+                    Object::Reference((index + 1, 0)),
+                );
+            }
+            dict
+        };
+
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let first_id = document.add_object(dictionary! {
+            "Type" => "Test",
+            "Big" => big(),
+        });
+        let second_id = document.add_object(dictionary! {
+            "Type" => "Test",
+            "Big" => big(),
+        });
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+
+        let file = PdfFile::from_bytes(bytes.clone());
+        let interned = file.document().unwrap();
+        let first = interned
+            .get_dictionary(first_id)
+            .unwrap()
+            .get(b"Big")
+            .unwrap()
+            .as_dict()
+            .unwrap();
+        let second = interned
+            .get_dictionary(second_id)
+            .unwrap()
+            .get(b"Big")
+            .unwrap()
+            .as_dict()
+            .unwrap();
+        assert_eq!(first, second);
+        assert!(
+            std::ptr::eq(first.as_hashmap(), second.as_hashmap()),
+            "repeated large dictionaries must share one parsed map"
+        );
+
+        // Copy-on-write keeps the value semantics: editing one object does
+        // not change the object whose map it shared.
+        let mut interned = interned;
+        interned
+            .get_dictionary_mut(second_id)
+            .unwrap()
+            .get_mut(b"Big")
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set(b"Extra".to_vec(), Object::Integer(1));
+        let first_after = interned
+            .get_dictionary(first_id)
+            .unwrap()
+            .get(b"Big")
+            .unwrap()
+            .as_dict()
+            .unwrap();
+        assert!(!first_after.has(b"Extra"));
+        assert_eq!(first_after.len(), 24);
+
+        let eager = Document::load_mem_with_options(
+            &bytes,
+            LoadOptions {
+                intern_dictionaries: false,
+                ..LoadOptions::default()
+            },
+        )
+        .unwrap();
+        let eager_first = eager
+            .get_dictionary(first_id)
+            .unwrap()
+            .get(b"Big")
+            .unwrap()
+            .as_dict()
+            .unwrap();
+        let eager_second = eager
+            .get_dictionary(second_id)
+            .unwrap()
+            .get(b"Big")
+            .unwrap()
+            .as_dict()
+            .unwrap();
+        assert!(
+            !std::ptr::eq(eager_first.as_hashmap(), eager_second.as_hashmap()),
+            "interning must be opt-in"
+        );
     }
 
     #[test]
