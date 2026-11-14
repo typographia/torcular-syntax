@@ -8,6 +8,9 @@
 //! Keeping the facade thin is deliberate: when the vendored fork is ready to
 //! expose a different object model, only this crate's public surface changes.
 
+pub mod lazy;
+
+pub use lazy::LazyDocument;
 pub use lopdf;
 pub use lopdf::{
     Dictionary, Document, Error, IncrementalDocument, LoadOptions, Object, ObjectId, Result,
