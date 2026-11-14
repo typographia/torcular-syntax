@@ -13,8 +13,8 @@ pub mod lazy;
 pub use lazy::LazyDocument;
 pub use lopdf;
 pub use lopdf::{
-    Dictionary, Document, Error, IncrementalDocument, LoadOptions, Object, ObjectId, Result,
-    SaveOptions, Stream,
+    Dictionary, Document, Error, IncrementalDocument, LoadOptions, Object, ObjectId, PdfName,
+    Result, SaveOptions, Stream,
 };
 
 /// The PDF version declared in the header, e.g. `"1.7"` or `"2.0"`.
@@ -555,8 +555,8 @@ mod tests {
         stream.dict.set(
             "Filter",
             vec![
-                Object::Name(b"Crypt".to_vec()),
-                Object::Name(b"FlateDecode".to_vec()),
+                Object::Name(b"Crypt".to_vec().into()),
+                Object::Name(b"FlateDecode".to_vec().into()),
             ],
         );
         stream.dict.set(
@@ -590,7 +590,7 @@ mod tests {
         // An unnamed /Crypt is Identity even though the default is AES.
         let mut object = Object::Stream(Stream::new(
             dictionary! {
-                "Filter" => vec![Object::Name(b"Crypt".to_vec())],
+                "Filter" => vec![Object::Name(b"Crypt".to_vec().into())],
                 "DecodeParms" => Object::Array(vec![Object::Dictionary(dictionary! {})]),
             },
             b"plaintext".to_vec(),
@@ -1446,8 +1446,8 @@ end"#;
         let stream = Stream::new(
             dictionary! {
                 "Filter" => vec![
-                    Object::Name(b"ASCIIHexDecode".to_vec()),
-                    Object::Name(b"DCTDecode".to_vec()),
+                    Object::Name(b"ASCIIHexDecode".to_vec().into()),
+                    Object::Name(b"DCTDecode".to_vec().into()),
                 ],
             },
             b"4A504547>".to_vec(),
@@ -1461,8 +1461,8 @@ end"#;
         stream.dict.set(
             "Filter",
             vec![
-                Object::Name(b"FlateDecode".to_vec()),
-                Object::Name(b"DCTDecode".to_vec()),
+                Object::Name(b"FlateDecode".to_vec().into()),
+                Object::Name(b"DCTDecode".to_vec().into()),
             ],
         );
         assert_eq!(
@@ -1476,8 +1476,8 @@ end"#;
         let stream = Stream::new(
             dictionary! {
                 "Filter" => vec![
-                    Object::Name(b"DCTDecode".to_vec()),
-                    Object::Name(b"FlateDecode".to_vec()),
+                    Object::Name(b"DCTDecode".to_vec().into()),
+                    Object::Name(b"FlateDecode".to_vec().into()),
                 ],
             },
             b"JPEG".to_vec(),
@@ -1500,8 +1500,8 @@ end"#;
         stream.dict.set(
             "Filter",
             vec![
-                Object::Name(b"FlateDecode".to_vec()),
-                Object::Name(b"MysteryDecode".to_vec()),
+                Object::Name(b"FlateDecode".to_vec().into()),
+                Object::Name(b"MysteryDecode".to_vec().into()),
             ],
         );
         assert_eq!(stream.get_plain_content().unwrap(), payload);
@@ -1510,7 +1510,7 @@ end"#;
         // an image stream is left untouched and still decodes on demand.
         let mut stream = Stream::new(
             dictionary! {
-                "Filter" => Object::Array(vec![Object::Name(b"DCTDecode".to_vec())]),
+                "Filter" => Object::Array(vec![Object::Name(b"DCTDecode".to_vec().into())]),
             },
             b"JPEG".to_vec(),
         );
