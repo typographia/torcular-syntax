@@ -34,10 +34,11 @@ impl std::fmt::Debug for LazyDocument {
     }
 }
 
-fn options() -> LoadOptions {
+fn options(password: Option<&str>) -> LoadOptions {
     LoadOptions {
         max_decompressed_size: Some(DEFAULT_MAX_DECOMPRESSED_SIZE),
         intern_dictionaries: true,
+        password: password.map(str::to_string),
         ..LoadOptions::default()
     }
 }
@@ -48,13 +49,23 @@ impl LazyDocument {
     /// eagerly; content, fonts, images and annotations stay on demand.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_file(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_file_with_password(path, None)
+    }
+
+    /// Like [`LazyDocument::open_file`], with a password for encrypted PDFs.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_file_with_password(
+        path: impl AsRef<Path>,
+        password: Option<&str>,
+    ) -> Result<Self> {
         let file = std::fs::File::open(path)?;
         let length = file.metadata()?.len() as usize;
         let source = FileRangeSource {
             file: Mutex::new(file),
             length,
         };
-        let reader = Reader::with_range_source(Box::new(source), options()).read_shell()?;
+        let reader =
+            Reader::with_range_source(Box::new(source), options(password)).read_shell()?;
         Ok(Self { reader })
     }
 
@@ -62,7 +73,7 @@ impl LazyDocument {
     /// unused objects are not parsed; a file source is preferable for large
     /// documents.
     pub fn open_bytes(bytes: Vec<u8>) -> Result<Self> {
-        let reader = Reader::owned_with_options(bytes, options()).read_shell()?;
+        let reader = Reader::owned_with_options(bytes, options(None)).read_shell()?;
         Ok(Self { reader })
     }
 
@@ -292,6 +303,65 @@ mod tests {
         let mut bytes = Vec::new();
         document.save_to(&mut bytes).unwrap();
         bytes
+    }
+
+    #[test]
+    fn lazy_shell_decrypts_empty_user_password_documents() {
+        use lopdf::{EncryptionState, EncryptionVersion, Permissions, dictionary};
+
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let info_id = document.add_object(dictionary! {
+            "Title" => Object::string_literal("encrypted title"),
+        });
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+        document.trailer.set("Info", info_id);
+        document.trailer.set(
+            "ID",
+            vec![
+                Object::string_literal(b"0123456789abcdef".to_vec()),
+                Object::string_literal(b"0123456789abcdef".to_vec()),
+            ],
+        );
+        let state = EncryptionState::try_from(EncryptionVersion::V2 {
+            document: &document,
+            owner_password: "owner",
+            user_password: "",
+            key_length: 128,
+            permissions: Permissions::PRINTABLE,
+        })
+        .unwrap();
+        document.encrypt(&state).unwrap();
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+
+        let lazy = LazyDocument::open_bytes(bytes).unwrap();
+        assert_eq!(lazy.shell().get_pages().len(), 1);
+        let title = lazy
+            .shell()
+            .get_dictionary(info_id)
+            .unwrap()
+            .get(b"Title")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert_eq!(title, b"encrypted title");
     }
 
     #[test]
