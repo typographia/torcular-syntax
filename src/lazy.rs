@@ -218,7 +218,7 @@ fn collect_dict_refs(
     // Interning in the reader makes repeated `/Resources` maps share one
     // `Dictionary` allocation.  Walk each distinct map once instead of once
     // per form; the reachable reference set is identical.
-    let identity = dict.as_hashmap() as *const _ as usize;
+    let identity = dict.as_ptr() as *const _ as usize;
     if !seen_dicts.insert(identity) {
         return;
     }

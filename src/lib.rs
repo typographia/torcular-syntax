@@ -458,7 +458,7 @@ mod tests {
             .unwrap();
         assert_eq!(first, second);
         assert!(
-            std::ptr::eq(first.as_hashmap(), second.as_hashmap()),
+            std::ptr::eq(first.as_ptr(), second.as_ptr()),
             "repeated large dictionaries must share one parsed map"
         );
 
@@ -506,7 +506,7 @@ mod tests {
             .as_dict()
             .unwrap();
         assert!(
-            !std::ptr::eq(eager_first.as_hashmap(), eager_second.as_hashmap()),
+            !std::ptr::eq(eager_first.as_ptr(), eager_second.as_ptr()),
             "interning must be opt-in"
         );
     }
