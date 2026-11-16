@@ -54,18 +54,14 @@ impl LazyDocument {
 
     /// Like [`LazyDocument::open_file`], with a password for encrypted PDFs.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn open_file_with_password(
-        path: impl AsRef<Path>,
-        password: Option<&str>,
-    ) -> Result<Self> {
+    pub fn open_file_with_password(path: impl AsRef<Path>, password: Option<&str>) -> Result<Self> {
         let file = std::fs::File::open(path)?;
         let length = file.metadata()?.len() as usize;
         let source = FileRangeSource {
             file: Mutex::new(file),
             length,
         };
-        let reader =
-            Reader::with_range_source(Box::new(source), options(password)).read_shell()?;
+        let reader = Reader::with_range_source(Box::new(source), options(password)).read_shell()?;
         Ok(Self { reader })
     }
 
@@ -137,6 +133,169 @@ impl LazyDocument {
         self.closure_with_pages(&document, &seeds, &[b"Kids", b"P"], &skip_pages)
     }
 
+    /// The page closure plus the structure elements that name this page.
+    ///
+    /// Loading the whole `/StructTreeRoot` closure for one page is expensive
+    /// (and adversarial documents can make it enormous).  The page's
+    /// `/StructParents` entry names the parent-tree array; its slots point at
+    /// the owning structure elements.  Fetch only those elements, their `/P`
+    /// ancestors and their `/A` attribute dictionaries, so `/K` order can be
+    /// reconstructed from the fetched chain.
+    pub fn page_document_with_structure(&mut self, page_id: ObjectId) -> Result<Document> {
+        let mut document = self.page_document(page_id)?;
+        let Some(root) = document
+            .trailer
+            .get(b"Root")
+            .and_then(Object::as_reference)
+            .ok()
+        else {
+            return Ok(document);
+        };
+        let Some(catalog) = document.get_dictionary(root).ok() else {
+            return Ok(document);
+        };
+        let Some(struct_root) = catalog
+            .get(b"StructTreeRoot")
+            .and_then(Object::as_reference)
+            .ok()
+        else {
+            return Ok(document);
+        };
+        self.fetch_object_into(&mut document, struct_root);
+
+        let Some(root_dict) = document.get_dictionary(struct_root).ok() else {
+            return Ok(document);
+        };
+        let role_map = root_dict
+            .get(b"RoleMap")
+            .and_then(Object::as_reference)
+            .ok();
+        let parent_tree = root_dict
+            .get(b"ParentTree")
+            .and_then(Object::as_reference)
+            .ok();
+        if let Some(role_map) = role_map {
+            self.fetch_object_into(&mut document, role_map);
+        }
+
+        let Some(key) = document
+            .get_dictionary(page_id)
+            .ok()
+            .and_then(|page| page.get(b"StructParents").and_then(Object::as_i64).ok())
+            .and_then(|key| u32::try_from(key).ok())
+        else {
+            return Ok(document);
+        };
+        let Some(parent_tree) = parent_tree else {
+            return Ok(document);
+        };
+        let Some(entries) = self.parent_tree_entries(&mut document, parent_tree, key) else {
+            return Ok(document);
+        };
+
+        let mut elements = Vec::new();
+        for entry in entries {
+            if let Object::Reference(id) = entry {
+                elements.push(id);
+            }
+        }
+        for id in elements {
+            self.fetch_ancestor_chain(&mut document, id, struct_root);
+        }
+        Ok(document)
+    }
+
+    fn fetch_object_into(&mut self, document: &mut Document, id: ObjectId) {
+        if document.objects.contains_key(&id) {
+            return;
+        }
+        if let Ok(object) = self.reader.get_object(id, &mut HashSet::new()) {
+            document.objects.insert(id, object);
+        }
+    }
+
+    /// Walk `/P` from a page-owned structure element to the root, fetching the
+    /// chain.  Attribute dictionaries are fetched as well because /ActualText
+    /// and /Alt live on them.
+    fn fetch_ancestor_chain(&mut self, document: &mut Document, start: ObjectId, root: ObjectId) {
+        let mut current = start;
+        let mut visited = HashSet::new();
+        while current != root && visited.insert(current) {
+            self.fetch_object_into(document, current);
+            let Some(dict) = document.get_dictionary(current).ok() else {
+                break;
+            };
+            let attributes = dict.get(b"A").and_then(Object::as_reference).ok();
+            let parent = dict.get(b"P").and_then(Object::as_reference).ok();
+            if let Some(attributes) = attributes {
+                self.fetch_object_into(document, attributes);
+            }
+            let Some(parent) = parent else {
+                break;
+            };
+            current = parent;
+        }
+        self.fetch_object_into(document, root);
+    }
+
+    /// Find one `/StructParents` array in the parent-tree number tree without
+    /// following the array's structure-element references.
+    fn parent_tree_entries(
+        &mut self,
+        document: &mut Document,
+        node: ObjectId,
+        key: u32,
+    ) -> Option<Vec<Object>> {
+        self.fetch_object_into(document, node);
+        let dict = document.get_dictionary(node).ok()?;
+        let nums = dict.get(b"Nums").ok().and_then(|value| match value {
+            Object::Array(array) => Some(array.clone()),
+            Object::Reference(id) => document
+                .get_object(*id)
+                .and_then(Object::as_array)
+                .ok()
+                .cloned(),
+            _ => None,
+        });
+        if let Some(nums) = nums {
+            for pair in nums.chunks(2) {
+                if pair.first().and_then(|value| value.as_i64().ok()) == Some(i64::from(key)) {
+                    return pair.get(1).and_then(|value| match value {
+                        Object::Array(array) => Some(array.clone()),
+                        Object::Reference(id) => {
+                            self.fetch_object_into(document, *id);
+                            document
+                                .get_object(*id)
+                                .and_then(Object::as_array)
+                                .ok()
+                                .cloned()
+                        }
+                        _ => None,
+                    });
+                }
+            }
+        }
+        let kids = dict.get(b"Kids").ok().and_then(|value| match value {
+            Object::Array(array) => Some(array.clone()),
+            Object::Reference(id) => document
+                .get_object(*id)
+                .and_then(Object::as_array)
+                .ok()
+                .cloned(),
+            _ => None,
+        });
+        if let Some(kids) = kids {
+            for kid in kids {
+                if let Object::Reference(id) = kid {
+                    if let Some(found) = self.parent_tree_entries(document, id, key) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn closure_with_pages(
         &mut self,
         shell: &Document,
@@ -145,6 +304,19 @@ impl LazyDocument {
         skip_pages: &HashSet<ObjectId>,
     ) -> Result<Document> {
         let mut document = shell.clone();
+        self.extend_closure(&mut document, seeds, skip, skip_pages)?;
+        Ok(document)
+    }
+
+    /// Add the transitive closure of `seeds` to an existing document.  Objects
+    /// already present are traversed but not fetched again.
+    fn extend_closure(
+        &mut self,
+        document: &mut Document,
+        seeds: &[ObjectId],
+        skip: &[&[u8]],
+        skip_pages: &HashSet<ObjectId>,
+    ) -> Result<()> {
         let mut queue: Vec<ObjectId> = seeds.to_vec();
         let mut visited: HashSet<ObjectId> = HashSet::new();
         let mut seen_dicts: HashSet<usize> = HashSet::new();
@@ -166,20 +338,14 @@ impl LazyDocument {
                 collect_refs(object, skip, &mut queue, &mut seen_dicts);
             }
         }
-        Ok(document)
+        Ok(())
     }
 }
 
-fn collect_seed(
-    value: &Object,
-    seeds: &mut Vec<ObjectId>,
-    seen_dicts: &mut HashSet<usize>,
-) {
+fn collect_seed(value: &Object, seeds: &mut Vec<ObjectId>, seen_dicts: &mut HashSet<usize>) {
     match value {
         Object::Reference(id) => seeds.push(*id),
-        Object::Array(_) | Object::Dictionary(_) => {
-            collect_refs(value, &[], seeds, seen_dicts)
-        }
+        Object::Array(_) | Object::Dictionary(_) => collect_refs(value, &[], seeds, seen_dicts),
         _ => {}
     }
 }
@@ -307,7 +473,7 @@ mod tests {
 
     #[test]
     fn lazy_shell_decrypts_empty_user_password_documents() {
-        use lopdf::{EncryptionState, EncryptionVersion, Permissions, dictionary};
+        use lopdf::{dictionary, EncryptionState, EncryptionVersion, Permissions};
 
         let mut document = Document::new();
         let pages_id = document.new_object_id();
@@ -373,7 +539,11 @@ mod tests {
         let page = lazy.page_document(page_id).unwrap();
         let content = page.get_page_content(page_id);
         assert!(content.windows(3).any(|window| window == b"(A)"));
-        assert!(page.get_dictionary(page_id).unwrap().get(b"Resources").is_ok());
+        assert!(page
+            .get_dictionary(page_id)
+            .unwrap()
+            .get(b"Resources")
+            .is_ok());
     }
 
     #[test]
