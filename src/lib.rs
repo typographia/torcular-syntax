@@ -138,8 +138,21 @@ impl PdfFile {
                 let document = self.document()?;
                 if document.is_encrypted() {
                     // The reader deliberately stops before loading encrypted
-                    // objects when no password was supplied.
-                    Err(lopdf::Error::PasswordRequired)
+                    // objects when no password was supplied.  A non-Standard
+                    // security handler (Adobe.PubSec) cannot be opened with a
+                    // password at all, so report it separately.
+                    let filter = document
+                        .get_encrypted()
+                        .ok()
+                        .and_then(|dict| dict.get(b"Filter").ok())
+                        .and_then(|object| object.as_name().ok())
+                        .map(|name| String::from_utf8_lossy(name).into_owned());
+                    match filter {
+                        Some(filter) if filter != "Standard" => {
+                            Err(lopdf::Error::UnsupportedSecurityHandler(filter))
+                        }
+                        _ => Err(lopdf::Error::PasswordRequired),
+                    }
                 } else {
                     Ok(document)
                 }
