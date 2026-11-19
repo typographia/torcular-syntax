@@ -533,6 +533,58 @@ mod tests {
         assert_eq!(title, b"encrypted title");
     }
 
+    /// Page attributes are often indirect (`/MediaBox 1897 0 R` - one object
+    /// shared by every page, as xdvipdfmx writes it).  The shell is what
+    /// `document_info` reads them from, so it has to resolve them; without
+    /// that every page fell back to US Letter and an A4 thesis rendered
+    /// 612x792 in the wrong shape.
+    #[test]
+    fn the_shell_resolves_an_indirect_media_box() {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let media_id = document.add_object(Object::Array(vec![
+            Object::Real(0.0),
+            Object::Real(0.0),
+            Object::Real(595.28),
+            Object::Real(841.89),
+        ]));
+        let content_id = document.add_object(Stream::new(dictionary! {}, b"".to_vec()));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => Object::Reference(media_id),
+            "Contents" => content_id,
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+
+        let lazy = LazyDocument::open_bytes(bytes).unwrap();
+        let shell = lazy.shell();
+        assert!(
+            shell.objects.contains_key(&media_id),
+            "the shell must fetch the /MediaBox object it refers to"
+        );
+        let media = shell
+            .get_dictionary(page_id)
+            .unwrap()
+            .get_deref(b"MediaBox", shell)
+            .unwrap();
+        assert_eq!(media.as_array().unwrap().len(), 4);
+    }
+
     #[test]
     fn lazy_page_document_contains_content_and_resources() {
         let bytes = sample_pdf();
