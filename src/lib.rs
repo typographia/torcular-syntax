@@ -392,6 +392,23 @@ mod tests {
         assert_eq!(state.permissions().bits(), 0xffff_f0c4);
     }
 
+    /// Balanced parentheses are string content, not delimiters (ISO 32000-1
+    /// 7.3.4.2; pdfium ReadString appends both parens).  `weblinks.pdf`
+    /// writes `(javascript:alert(0).  This might be a JS link.)` and the
+    /// parens used to be dropped, giving `javascript:alert0.`.
+    #[test]
+    fn balanced_parentheses_stay_in_a_literal_string() {
+        let content = lopdf::content::Content::decode(
+            b"BT (javascript:alert(0).  This might be a JS link.) Tj ET",
+        )
+        .unwrap();
+        let operands = &content.operations[1].operands;
+        assert_eq!(
+            operands[0].as_str().unwrap(),
+            b"javascript:alert(0).  This might be a JS link."
+        );
+    }
+
     #[test]
     fn content_real_parser_matches_standard_float_parsing() {
         let content = lopdf::content::Content::decode(
