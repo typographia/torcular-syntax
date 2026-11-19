@@ -305,6 +305,9 @@ impl LazyDocument {
     ) -> Result<Document> {
         let mut document = shell.clone();
         self.extend_closure(&mut document, seeds, skip, skip_pages)?;
+        // An indirect `/DecodeParms` cannot be resolved by the stream decoder
+        // (it has no document); the eager loader does this once after load.
+        document.inline_indirect_decode_params();
         Ok(document)
     }
 
