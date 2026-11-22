@@ -86,11 +86,22 @@ impl LazyDocument {
     }
 
     /// Builds a document containing the shell plus the transitive closure of
-    /// one page, skipping structural references that would pull in parents and
-    /// siblings.
+    /// one page, skipping every other page so that /Parent and /Kids cannot
+    /// pull in siblings.
+    ///
+    /// The exclusion is by object id, not by dictionary key name.  Resource
+    /// names are arbitrary; a tiling pattern is commonly named `/P`, and
+    /// skipping every key spelled `P` dropped such a pattern from the
+    /// closure (rendering then failed with `ObjectNotFound`).
     pub fn page_document(&mut self, page_id: ObjectId) -> Result<Document> {
         let shell = self.reader.document.clone();
-        self.closure_with_pages(&shell, &[page_id], &[b"Kids", b"P"], &HashSet::new())
+        let skip_pages: HashSet<ObjectId> = shell
+            .get_pages()
+            .values()
+            .copied()
+            .filter(|id| *id != page_id)
+            .collect();
+        self.closure_with_pages(&shell, &[page_id], &[], &skip_pages)
     }
 
     /// Builds a document containing the shell plus the closure of the named
@@ -391,8 +402,20 @@ fn collect_dict_refs(
     if !seen_dicts.insert(identity) {
         return;
     }
+    // /Parent and /Kids are structural only on page-tree nodes.  Matching
+    // those names everywhere would also drop a resource whose name happens to
+    // be "P" or "Kids" (resource names are arbitrary).
+    let page_tree_node = dict
+        .get(b"Type")
+        .and_then(Object::as_name)
+        .map(|name| name == b"Page" || name == b"Pages")
+        .unwrap_or(false);
     for (key, value) in dict.iter() {
-        if skip.contains(&key.as_slice()) {
+        let name = key.as_slice();
+        if skip.contains(&name) {
+            continue;
+        }
+        if page_tree_node && (name == b"Parent" || name == b"Kids") {
             continue;
         }
         collect_refs(value, skip, out, seen_dicts);
@@ -599,6 +622,106 @@ mod tests {
             .unwrap()
             .get(b"Resources")
             .is_ok());
+    }
+
+    /// A tiling pattern is commonly named `/P`.  The page closure used to
+    /// skip every dictionary key spelled `P` (to avoid the page-tree
+    /// `/Parent`) and therefore dropped the pattern object; rendering then
+    /// reported `ObjectNotFound` for the `5 0 R` pattern stream.
+    #[test]
+    fn a_pattern_resource_named_p_is_in_the_page_closure() {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let pattern_id = document.add_object(Stream::new(
+            dictionary! {
+                "Type" => "Pattern",
+                "PatternType" => 1,
+                "PaintType" => 1,
+                "TilingType" => 1,
+                "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+                "XStep" => 10,
+                "YStep" => 10,
+            },
+            b"0 0 1 rg 0 0 5 10 re f".to_vec(),
+        ));
+        let resources_id = document.add_object(dictionary! {
+            "Pattern" => dictionary! { "P" => pattern_id },
+        });
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            b"/Pattern cs /P scn 0 0 10 10 re f".to_vec(),
+        ));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+
+        let mut lazy = LazyDocument::open_bytes(bytes).unwrap();
+        let page = lazy.page_document(page_id).unwrap();
+        assert!(
+            page.objects.contains_key(&pattern_id),
+            "the /P pattern resource must be fetched for the page"
+        );
+        assert!(page.get_object(pattern_id).is_ok());
+    }
+
+    /// The closure walks /Parent and /Kids, so it must exclude the other page
+    /// objects by id rather than trusting a key-name blacklist.
+    #[test]
+    fn the_page_closure_excludes_sibling_pages() {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let content_id = document.add_object(Stream::new(dictionary! {}, b"q Q".to_vec()));
+        let sibling_content_id =
+            document.add_object(Stream::new(dictionary! {}, b"q Q".to_vec()));
+        let first = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+        });
+        let second = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => sibling_content_id,
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(first), Object::Reference(second)],
+                "Count" => 2,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+
+        let mut lazy = LazyDocument::open_bytes(bytes).unwrap();
+        let page = lazy.page_document(first).unwrap();
+        assert!(page.objects.contains_key(&content_id));
+        // Page dictionaries are part of the shell; their content must not be.
+        assert!(!page.objects.contains_key(&sibling_content_id));
     }
 
     #[test]
