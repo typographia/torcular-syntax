@@ -1168,27 +1168,39 @@ end"#;
     }
 
     #[test]
-    fn short_or_mis_padded_aes_data_is_not_fatal() {
+    fn truncated_or_mis_padded_aes_data_is_rejected() {
+        use crate::lopdf::encryption::DecryptionError;
         use crate::lopdf::encryption::crypt_filters::{Aes128CryptFilter, CryptFilter};
 
         let filter = Aes128CryptFilter;
         let key = [7u8; 16];
+        // Nothing to decrypt: an empty payload or one holding only the IV.
         assert_eq!(filter.decrypt(&key, &[]).unwrap(), Vec::<u8>::new());
-        assert_eq!(filter.decrypt(&key, &[0u8; 10]).unwrap(), Vec::<u8>::new());
+        assert_eq!(filter.decrypt(&key, &[0u8; 16]).unwrap(), Vec::<u8>::new());
 
+        // AES-CBC ciphertext is a whole number of blocks (ISO 32000-1,
+        // 7.6.3.4): a truncated payload is reported, not decrypted into junk.
+        assert!(matches!(
+            filter.decrypt(&key, &[0u8; 10]),
+            Err(DecryptionError::InvalidCipherTextLength)
+        ));
         let ciphertext = filter.encrypt(&key, b"hello").unwrap();
-        // A partial trailing block is ignored instead of rejecting the object.
         let mut partial = ciphertext.clone();
         partial.push(0);
-        assert!(filter.decrypt(&key, &partial).is_ok());
+        assert!(matches!(
+            filter.decrypt(&key, &partial),
+            Err(DecryptionError::InvalidCipherTextLength)
+        ));
 
-        // Invalid PKCS#5 padding returns the unpadded block, not an error.
+        // Invalid PKCS#5 padding is reported instead of returning junk.
         let mut corrupt = ciphertext;
         if let Some(last) = corrupt.last_mut() {
             *last ^= 0xff;
         }
-        let plain = filter.decrypt(&key, &corrupt).expect("fail soft");
-        assert!(!plain.is_empty());
+        assert!(matches!(
+            filter.decrypt(&key, &corrupt),
+            Err(DecryptionError::Padding)
+        ));
     }
     #[test]
     fn newer_free_entries_do_not_resurrect_older_objects() {
