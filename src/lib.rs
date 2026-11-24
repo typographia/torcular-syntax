@@ -668,28 +668,41 @@ mod tests {
                 .expect("plain content")
         }
 
-        // A producer that omits `endstream` still has a usable `endobj`
-        // boundary (pdfium FindStreamEndPos, cpdf_syntax_parser.cpp:742-775).
+        // ISO 32000-1 7.3.8.2: only one EOL-framed `endstream` immediately
+        // followed by `endobj` identifies the payload. A producer that omits
+        // `endstream` leaves the boundary ambiguous, so the object is dropped
+        // (upstream 675f451, #568) while its neighbour still loads.
         let document =
             document_with_stream("3 0 obj\n<</Length 999>>\nstream\nBARE-ENDOBJ\nendobj\n");
-        assert_eq!(stream_content(&document), b"BARE-ENDOBJ");
+        assert!(document.get_object((3, 0)).is_err());
         assert!(document.get_object((4, 0)).is_ok());
 
-        // Misspelled terminators accepted by pdf.js are accepted here too.
+        // Misspelled terminators are not a recovery signal any more.
         let document =
             document_with_stream("3 0 obj\n<</Length 3>>\nstream\nMISSPELLED\nendsteam\nendobj\n");
-        assert_eq!(stream_content(&document), b"MISSPELLED");
+        assert!(document.get_object((3, 0)).is_err());
         assert!(document.get_object((4, 0)).is_ok());
 
-        // A negative length is not fatal; recovery still delimits the payload.
+        // A negative length cannot delimit a payload and is not recovered.
         let document =
             document_with_stream("3 0 obj\n<</Length -7>>\nstream\nNEGATIVE\nendstream\nendobj\n");
-        assert_eq!(stream_content(&document), b"NEGATIVE");
+        assert!(document.get_object((3, 0)).is_err());
         assert!(document.get_object((4, 0)).is_ok());
 
         // With no terminator at all the scan stops at the next xref object
-        // start: the stream stays empty and the neighbour is untouched.
+        // start: the stream is dropped and the neighbour is untouched.
         let document = document_with_stream("3 0 obj\n<</Length 999>>\nstream\nunterminated\n");
+        assert!(document.get_object((3, 0)).is_err());
+        assert!(document.get_object((4, 0)).is_ok());
+
+        // The single unambiguous fence still recovers a /Length mismatch, and
+        // a missing /Length keeps the lenient empty-stream fallback.
+        let document =
+            document_with_stream("3 0 obj\n<</Length 999>>\nstream\nRECOVERED\nendstream\nendobj\n");
+        assert_eq!(stream_content(&document), b"RECOVERED");
+        assert!(document.get_object((4, 0)).is_ok());
+
+        let document = document_with_stream("3 0 obj\n<<>>\nstream\nendstream\nendobj\n");
         assert!(stream_content(&document).is_empty());
         assert!(document.get_object((4, 0)).is_ok());
     }
