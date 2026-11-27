@@ -101,7 +101,53 @@ impl LazyDocument {
             .copied()
             .filter(|id| *id != page_id)
             .collect();
-        self.closure_with_pages(&shell, &[page_id], &[], &skip_pages)
+        let mut document = self.closure_with_pages(&shell, &[page_id], &[], &skip_pages)?;
+        // The form model is catalog-level: a dynamic-XFA page keeps its
+        // template in the catalog's /AcroForm, outside the page closure.  The
+        // renderer cannot decide that the page only carries the fallback
+        // content without it, so load that closure too when the catalog asks
+        // for rendering.  Pages stay excluded, like `catalog_document`.
+        let needs_rendering = document
+            .catalog()
+            .ok()
+            .is_some_and(|catalog| catalog.get(b"NeedsRendering").is_ok());
+        if needs_rendering {
+            self.extend_catalog_keys(&mut document, &[b"AcroForm"])?;
+        }
+        Ok(document)
+    }
+
+    /// Extends a page document with the closure of the named catalog entries.
+    /// Pages themselves stay excluded, exactly like `catalog_document`.
+    fn extend_catalog_keys(&mut self, document: &mut Document, keys: &[&[u8]]) -> Result<()> {
+        let seeds = {
+            let Some(root) = document
+                .trailer
+                .get(b"Root")
+                .and_then(Object::as_reference)
+                .ok()
+            else {
+                return Ok(());
+            };
+            let Some(Object::Dictionary(catalog)) = document.objects.get(&root) else {
+                return Ok(());
+            };
+            let mut seeds = Vec::new();
+            let mut seen_dicts = HashSet::new();
+            for key in keys {
+                if let Ok(value) = catalog.get(key) {
+                    collect_seed(value, &mut seeds, &mut seen_dicts);
+                }
+            }
+            seeds
+        };
+        if seeds.is_empty() {
+            return Ok(());
+        }
+        let skip_pages: HashSet<ObjectId> = document.get_pages().values().copied().collect();
+        self.extend_closure(document, &seeds, &[b"Kids", b"P"], &skip_pages)?;
+        document.inline_indirect_decode_params();
+        Ok(())
     }
 
     /// Builds a document containing the shell plus the closure of the named
@@ -119,7 +165,7 @@ impl LazyDocument {
         let mut seeds = Vec::new();
         let mut seen_dicts = HashSet::new();
         for key in keys {
-            if let Ok(value) = catalog.get(*key) {
+            if let Ok(value) = catalog.get(key) {
                 collect_seed(value, &mut seeds, &mut seen_dicts);
             }
             // Outlines may name destinations through the old-style /Dests
