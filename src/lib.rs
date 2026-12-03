@@ -126,6 +126,21 @@ impl PdfFile {
     /// [`lopdf::Error::PasswordRequired`].  Reading commands should use this
     /// entry point; [`PdfFile::document`] remains the raw loader for callers
     /// that only need the object structure or want to report encryption.
+    /// Load with a host-unwrapped Adobe.PubSec file key (see
+    /// torcular_content::PubSecRecipient).  The key must already be the final
+    /// file-encryption key; lopdf only uses it, it does not parse CMS.
+    pub fn document_with_pubsec_key(&self, key: Vec<u8>) -> Result<Document> {
+        Document::load_mem_with_options(
+            &self.bytes,
+            LoadOptions {
+                max_decompressed_size: Some(DEFAULT_MAX_DECOMPRESSED_SIZE),
+                intern_dictionaries: true,
+                pubsec_file_key: Some(key),
+                ..LoadOptions::default()
+            },
+        )
+    }
+
     pub fn document_with_password(&self, password: Option<&str>) -> Result<Document> {
         match password {
             Some(password) => {
@@ -697,8 +712,9 @@ mod tests {
 
         // The single unambiguous fence still recovers a /Length mismatch, and
         // a missing /Length keeps the lenient empty-stream fallback.
-        let document =
-            document_with_stream("3 0 obj\n<</Length 999>>\nstream\nRECOVERED\nendstream\nendobj\n");
+        let document = document_with_stream(
+            "3 0 obj\n<</Length 999>>\nstream\nRECOVERED\nendstream\nendobj\n",
+        );
         assert_eq!(stream_content(&document), b"RECOVERED");
         assert!(document.get_object((4, 0)).is_ok());
 
@@ -1169,8 +1185,8 @@ end"#;
 
     #[test]
     fn truncated_or_mis_padded_aes_data_is_rejected() {
-        use crate::lopdf::encryption::DecryptionError;
         use crate::lopdf::encryption::crypt_filters::{Aes128CryptFilter, CryptFilter};
+        use crate::lopdf::encryption::DecryptionError;
 
         let filter = Aes128CryptFilter;
         let key = [7u8; 16];
