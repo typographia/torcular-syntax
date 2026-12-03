@@ -126,6 +126,13 @@ impl PdfFile {
     /// [`lopdf::Error::PasswordRequired`].  Reading commands should use this
     /// entry point; [`PdfFile::document`] remains the raw loader for callers
     /// that only need the object structure or want to report encryption.
+    /// CMS EnvelopedData blobs listed in the /Encrypt dictionary, so a host
+    /// can unwrap the file key with its own recipient key before loading.
+    pub fn pubsec_recipients(&self) -> Result<Vec<Vec<u8>>> {
+        crate::lopdf::Reader::owned_with_options(self.bytes.clone(), LoadOptions::default())
+            .read_pubsec_recipients()
+    }
+
     /// Load with a host-unwrapped Adobe.PubSec file key (see
     /// torcular_content::PubSecRecipient).  The key must already be the final
     /// file-encryption key; lopdf only uses it, it does not parse CMS.
