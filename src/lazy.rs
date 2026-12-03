@@ -78,6 +78,13 @@ impl LazyDocument {
         &self.reader.document
     }
 
+    /// Drop parse-time caches between page documents.  The shell and page
+    /// tree stay resident; fetched ranges and decoded object streams are
+    /// re-fetched on demand.
+    pub fn clear_page_caches(&mut self) {
+        self.reader.clear_parse_caches();
+    }
+
     /// Number of bytes fetched from the source so far and the logical file
     /// length, for diagnostics.
     pub fn stats(&self) -> (usize, usize) {
