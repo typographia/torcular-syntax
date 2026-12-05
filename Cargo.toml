@@ -1,19 +1,23 @@
 [package]
 name = "torcular-syntax"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-repository.workspace = true
-rust-version.workspace = true
+description = "PDF syntax layer: objects, xref, streams and document assembly on the Torcular lopdf fork."
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/typographia/torcular-syntax"
+rust-version = "1.88"
 
 # The browser target needs getrandom's wasm_js backend for encryption IVs.
 # Native keeps lopdf's date and rayon features; the wasm core is single-threaded
 # and does not need the clock backend.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-lopdf = { path = "../../vendor/lopdf", default-features = false, features = ["wasm_js"] }
+lopdf = { git = "https://github.com/typographia/lopdf.git", rev = "688a69082624eb6d21a3557da2ee0332bfb50c09", default-features = false, features = ["wasm_js"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-lopdf = { path = "../../vendor/lopdf" }
+lopdf = { git = "https://github.com/typographia/lopdf.git", rev = "688a69082624eb6d21a3557da2ee0332bfb50c09" }
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
