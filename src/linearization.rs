@@ -1,871 +1,1156 @@
-//! Linearisation hints (ISO 32000-1 Annex F).
+//! Linearized-PDF hint reading (ISO 32000-1 Annex F).
 //!
-//! A linearised PDF starts with a `/Linearized` dictionary and carries a
-//! primary hint stream whose page-offset table lets a range reader fetch the
-//! first page before the rest of the file.  This module decodes just enough
-//! of that structure for a browser host to order its range requests:
+//! This module parses the linearization parameter dictionary (F.2) and the
+//! page-offset plus shared-object hint tables of the primary hint stream
+//! (F.3.2 / F.3.3) far enough to answer which byte ranges the first page
+//! needs.  Hint tables are bit-packed, so they are read through an explicit
+//! bounded [`BitReader`]; every declared size is checked against the file
+//! length before any slicing or allocation.
 //!
-//! * the linearisation parameter dictionary (`/L /H /O /E /N /T`),
-//! * the primary hint stream's `/S` and `/T` entries (bounds checks, page
-//!   table start), and
-//! * the page-offset hint table.
+//! The decoder is deliberately conservative.  When the parameter dictionary
+//! is absent or invalid [`linearization`] returns `None`.  When the dictionary
+//! is valid but the hint stream is missing, filtered or truncated the result
+//! is still `Some`, with an empty [`Linearization::needed_ranges`] so the
+//! caller falls back to loading the whole file.
 //!
-//! Everything is advisory: a missing, truncated or implausible table returns
-//! `None` and the ordinary on-demand reader behaves exactly as before.  No
-//! decoded offset is trusted unless it lies inside the file.
+//! Only unfiltered hint streams are decoded.  A hint stream that carries a
+//! `/Filter` is treated exactly like a missing one.
 
-use lopdf::{Dictionary, Object, Stream};
+const MAX_PAGES: i64 = 1_000_000;
+const MAX_COUNT: u64 = 1_000_000;
+const MAX_DICT_DEPTH: usize = 32;
 
-use crate::DEFAULT_MAX_DECOMPRESSED_SIZE;
-
-/// Decoded linearisation hints for one file.
+/// The linearization parameters of a file and the first page's byte ranges.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LinearizationHints {
-    /// `/L`: total file length declared by the linearisation dictionary.
+pub struct Linearization {
+    /// Value of `/L`.
     pub file_length: u64,
-    /// `/E`: offset of the end of the first page's section.
+    /// Value of `/E`, the offset of the end of the first page.
     pub first_page_end: u64,
-    /// `/T`: offset of the first entry of the main cross-reference table.
+    /// Value of `/T`, the offset of the first main cross-reference entry.
     pub main_xref_offset: u64,
-    /// `/H[0]`: offset of the primary hint stream object.
-    pub hint_stream_offset: u64,
-    /// `/H[1]`: declared length of the primary hint stream.
-    pub hint_stream_length: u64,
-    /// `/N`: number of pages.
+    /// First element of `/H`, the offset of the hint stream object.
+    pub hint_offset: u64,
+    /// Second element of `/H`, the length of the hint stream.
+    pub hint_length: u64,
+    /// Value of `/N`, the page count.
     pub page_count: u32,
-    /// Byte offset of each page's object, in page order.
-    pub page_offsets: Vec<u64>,
+    /// The first page's object numbers.  The hint tables locate objects only
+    /// at page granularity, so each object is paired with the start offset of
+    /// the first page section.
+    pub first_page_objects: Vec<(u32, u64)>,
+    needed: Vec<(u64, u64)>,
 }
 
-/// Reads linearisation hints from a complete in-memory file.
-///
-/// Returns `None` when the file is not linearised, when the linearisation
-/// dictionary is malformed, or when the hint stream cannot be trusted.  A
-/// malformed hint table is never a hard error and never panics.
-pub fn linearization_hints(bytes: &[u8]) -> Option<LinearizationHints> {
-    let file_length = u64::try_from(bytes.len()).ok()?;
-    let lin_dict = linearization_dictionary(bytes)?;
-
-    let declared_length = dict_int(lin_dict, b"L")?;
-    // The file length must describe the buffer we were handed; anything else
-    // means the offsets cannot be validated against `bytes`.
-    if declared_length != file_length || declared_length == 0 {
-        return None;
+impl Linearization {
+    /// Conservative byte ranges the first page needs, in file order, merged
+    /// and non-overlapping.  They are guaranteed to cover the header, the
+    /// linearization dictionary, the first-page cross-reference section, the
+    /// first page's objects and the shared objects it references.  Empty when
+    /// the hint stream could not be decoded.
+    pub fn needed_ranges(&self) -> Vec<(u64, u64)> {
+        self.needed.clone()
     }
-    let page_count = u32::try_from(dict_int(lin_dict, b"N")?).ok()?;
-    // Every page needs at least one byte in the file, so a larger `/N` is a
-    // lie that would otherwise ask for an unbounded page-offset vector.
-    if page_count == 0 || u64::from(page_count) > file_length {
-        return None;
-    }
-    let first_page_end = dict_int(lin_dict, b"E")?;
-    let main_xref_offset = dict_int(lin_dict, b"T")?;
-    if first_page_end == 0 || first_page_end > file_length {
-        return None;
-    }
-    if main_xref_offset == 0 || main_xref_offset >= file_length {
-        return None;
-    }
-    // `/O` is the first page's object number; parse it for validity only.
-    let _first_page_object = dict_int(lin_dict, b"O")?;
-    let hint_range = dict_int_pair(lin_dict, b"H")?;
-    let (hint_stream_offset, hint_stream_length) = hint_range;
-    if hint_stream_offset == 0 || hint_stream_offset >= file_length {
-        return None;
-    }
-    let hint_end = hint_stream_offset.checked_add(hint_stream_length)?;
-    if hint_end > file_length || hint_stream_length == 0 {
-        return None;
-    }
-
-    let decoded = read_hint_stream(bytes, hint_stream_offset)?;
-    let hint_dict = hint_stream_dictionary(bytes, hint_stream_offset)?;
-    // `/S` points at the shared-object hint table inside the stream; `/T`
-    // (when present) is the start of the page-offset table.  Both are
-    // bounds-checked against the decoded stream.
-    let shared_offset = dict_int(hint_dict, b"S")?;
-    if shared_offset == 0 || shared_offset > u64::try_from(decoded.len()).ok()? {
-        return None;
-    }
-    let table_offset = dict_int(hint_dict, b"T").unwrap_or(0);
-    let table_offset = usize::try_from(table_offset).ok()?;
-    if table_offset >= decoded.len() {
-        return None;
-    }
-
-    let page_offsets = decode_page_offsets(
-        &decoded[table_offset..],
-        page_count,
-        file_length,
-        first_page_end,
-        hint_stream_offset,
-        hint_stream_length,
-    )?;
-
-    Some(LinearizationHints {
-        file_length,
-        first_page_end,
-        main_xref_offset,
-        hint_stream_offset,
-        hint_stream_length,
-        page_count,
-        page_offsets,
-    })
 }
 
-/// Ordered byte ranges `(offset, length)` a host should request for `page`.
-///
-/// The order is: the header and first-page section, the primary hint stream,
-/// then the target page's objects and finally its cross-reference table.  The
-/// cross-reference range is always last.  Ranges are clamped to the file and
-/// empty ranges are dropped, so no returned range exceeds the file length.
-pub fn needed_ranges(hints: &LinearizationHints, page: u32) -> Vec<(u64, u64)> {
-    let mut ranges: Vec<(u64, u64)> = Vec::new();
-    let mut push = |start: u64, length: u64| {
-        if length == 0 || start >= hints.file_length {
-            return;
+/// Parses the linearization parameter dictionary and, when possible, its hint
+/// stream.  Returns `None` for a non-linearized (or invalid) document.
+pub fn linearization(bytes: impl AsRef<[u8]>) -> Option<Linearization> {
+    let bytes = bytes.as_ref();
+    let file_length = bytes.len() as u64;
+
+    let entries = first_linearization_dict(bytes)?;
+
+    let declared_length = int_field(&entries, b"L")?;
+    if declared_length < 1 || declared_length as u64 != file_length {
+        return None;
+    }
+    let page_count = int_field(&entries, b"N")?;
+    if page_count < 1 || page_count > MAX_PAGES {
+        return None;
+    }
+    let first_page_object = int_field(&entries, b"O")?;
+    if first_page_object < 1 || first_page_object > u32::MAX as i64 {
+        return None;
+    }
+    let first_page_end = int_field(&entries, b"E")?;
+    if first_page_end < 1 || first_page_end as u64 > file_length {
+        return None;
+    }
+    let main_xref_offset = int_field(&entries, b"T")?;
+    if main_xref_offset < 1 || main_xref_offset as u64 >= file_length {
+        return None;
+    }
+    let first_page_no = match entries.iter().find(|(key, _)| key == b"P") {
+        Some((_, value)) => {
+            let page = value.as_int()?;
+            if page < 0 || page >= page_count {
+                return None;
+            }
+            page as u32
         }
-        let end = start.saturating_add(length).min(hints.file_length);
-        if end > start {
-            ranges.push((start, end - start));
-        }
+        None => 0,
     };
 
-    // Header plus the first page's objects (and its xref).
-    push(0, hints.first_page_end);
-    // The primary hint stream.
-    push(hints.hint_stream_offset, hints.hint_stream_length);
-
-    if let Some(&start) = hints.page_offsets.get(page as usize) {
-        let end = hints
-            .page_offsets
-            .iter()
-            .copied()
-            .filter(|offset| *offset > start)
-            .min()
-            .unwrap_or(hints.main_xref_offset);
-        if end > start {
-            push(start, end - start);
-        }
+    let hints = entries.iter().find(|(key, _)| key == b"H")?.1.as_array()?;
+    if hints.len() != 2 && hints.len() != 4 {
+        return None;
+    }
+    let hint_offset = hints[0].as_int()?;
+    let hint_length = hints[1].as_int()?;
+    if hint_offset <= 0 || hint_length <= 0 {
+        return None;
+    }
+    let hint_offset = hint_offset as u64;
+    let hint_length = hint_length as u64;
+    let hint_end = hint_offset.checked_add(hint_length)?;
+    if hint_end > file_length {
+        return None;
     }
 
-    // The main cross-reference table, always the last range.
-    push(
-        hints.main_xref_offset,
-        hints.file_length.saturating_sub(hints.main_xref_offset),
-    );
+    let page_count = page_count as u32;
+    let first_page_end = first_page_end as u64;
 
-    ranges
-}
-
-// ---------------------------------------------------------------------------
-// Hint table decoding
-// ---------------------------------------------------------------------------
-
-/// Tries the documented decodings in order and returns the first one whose
-/// result is plausible.  A wrong interpretation almost always fails the page
-/// count or the file-bounds check.
-fn decode_page_offsets(
-    data: &[u8],
-    expected_pages: u32,
-    file_length: u64,
-    first_page_end: u64,
-    hint_stream_offset: u64,
-    hint_stream_length: u64,
-) -> Option<Vec<u64>> {
-    let expected = expected_pages as usize;
-
-    let candidates = [
-        (BitOrder::Lsb, Layout::DeltaFlags),
-        (BitOrder::Msb, Layout::AnnexF),
-        (BitOrder::Msb, Layout::DeltaFlags),
-        (BitOrder::Lsb, Layout::AnnexF),
-    ];
-    for (order, layout) in candidates {
-        let decoded = match layout {
-            Layout::DeltaFlags => decode_delta_flags(data, expected, file_length, order),
-            Layout::AnnexF => decode_annex_f(
-                data,
-                expected,
-                file_length,
-                first_page_end,
-                hint_stream_offset,
-                hint_stream_length,
-                order,
-            ),
-        };
-        if let Some(offsets) = decoded {
-            if offsets.len() == expected && offsets.iter().all(|offset| *offset < file_length) {
-                return Some(offsets);
+    let mut needed = Vec::new();
+    let mut first_page_objects = Vec::new();
+    if let Some(stream) = parse_hint_stream(bytes, hint_offset) {
+        if let Some(decoded) = decode_hints(
+            &stream,
+            hint_offset,
+            hint_length,
+            page_count,
+            first_page_no,
+            first_page_object as u32,
+            first_page_end,
+            file_length,
+        ) {
+            let mut complete = true;
+            for index in 0..decoded.first_page_object_count {
+                match decoded.first_page_object.checked_add(index) {
+                    Some(number) => {
+                        first_page_objects.push((number, decoded.first_page_offset));
+                    }
+                    None => {
+                        complete = false;
+                        break;
+                    }
+                }
+            }
+            if complete {
+                needed.push((0, first_page_end));
+                needed.push((hint_offset, hint_end));
+                for identifier in &decoded.first_page_shared {
+                    if let Some(&(offset, length)) = decoded.shared_groups.get(*identifier as usize)
+                    {
+                        if let Some(end) = offset.checked_add(length) {
+                            if end <= file_length {
+                                needed.push((offset, end));
+                            }
+                        }
+                    }
+                }
+            } else {
+                first_page_objects.clear();
             }
         }
     }
-    None
+
+    Some(Linearization {
+        file_length,
+        first_page_end,
+        main_xref_offset: main_xref_offset as u64,
+        hint_offset,
+        hint_length,
+        page_count,
+        first_page_objects,
+        needed: merge_ranges(needed),
+    })
 }
 
-#[derive(Clone, Copy)]
-enum BitOrder {
-    Lsb,
-    Msb,
+fn merge_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if start >= end {
+            continue;
+        }
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => {
+                if end > last.1 {
+                    last.1 = end;
+                }
+            }
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
 }
 
-#[derive(Clone, Copy)]
-enum Layout {
-    /// The compact form used by this crate's fixtures: a page count, a base
-    /// offset, then per page a one-bit delta flag followed by a 32-bit delta.
-    DeltaFlags,
-    /// The Annex F.3 page-offset table as implemented by readers: a 288-bit
-    /// header followed by per-page object-count and page-length deltas.
-    AnnexF,
+fn int_field(entries: &[(Vec<u8>, Value)], name: &[u8]) -> Option<i64> {
+    entries
+        .iter()
+        .find(|(key, _)| key == name)
+        .and_then(|(_, value)| value.as_int())
+}
+
+struct HintStream<'a> {
+    content: &'a [u8],
+    shared_offset: usize,
+}
+
+fn parse_hint_stream(bytes: &[u8], hint_offset: u64) -> Option<HintStream<'_>> {
+    let start = usize::try_from(hint_offset).ok()?;
+    if start >= bytes.len() {
+        return None;
+    }
+    let mut scanner = Scanner::new(bytes, start);
+    scanner.integer()?;
+    scanner.integer()?;
+    if !scanner.keyword(b"obj") {
+        return None;
+    }
+    let Value::Dict(entries) = scanner.value(0)? else {
+        return None;
+    };
+    if !scanner.keyword(b"stream") {
+        return None;
+    }
+    match bytes.get(scanner.pos) {
+        Some(b'\r') => {
+            scanner.pos += 1;
+            if bytes.get(scanner.pos) == Some(&b'\n') {
+                scanner.pos += 1;
+            }
+        }
+        Some(b'\n') => scanner.pos += 1,
+        _ => return None,
+    }
+    let content_start = scanner.pos;
+    let length = usize::try_from(int_field(&entries, b"Length")?).ok()?;
+    let content_end = content_start.checked_add(length)?;
+    if content_end > bytes.len() {
+        return None;
+    }
+    let shared = int_field(&entries, b"S")?;
+    if shared <= 0 {
+        return None;
+    }
+    let shared_offset = usize::try_from(shared).ok()?;
+    if entries.iter().any(|(key, _)| key == b"Filter") {
+        return None;
+    }
+    let content = &bytes[content_start..content_end];
+    if shared_offset > content.len() {
+        return None;
+    }
+    Some(HintStream {
+        content,
+        shared_offset,
+    })
+}
+
+struct DecodedHints {
+    first_page_object: u32,
+    first_page_object_count: u32,
+    first_page_offset: u64,
+    first_page_shared: Vec<u32>,
+    shared_groups: Vec<(u64, u64)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_hints(
+    stream: &HintStream<'_>,
+    hint_offset: u64,
+    hint_length: u64,
+    page_count: u32,
+    first_page_no: u32,
+    first_page_object: u32,
+    first_page_end: u64,
+    file_length: u64,
+) -> Option<DecodedHints> {
+    let data = stream.content;
+    let total_bits = data.len().checked_mul(8)?;
+    let pages = page_count as usize;
+    let first_page_index = first_page_no as usize;
+
+    let mut bits = BitReader::new(data);
+    let object_least = bits.get(32)? as u64;
+    if object_least == 0 || object_least > MAX_COUNT {
+        return None;
+    }
+    let first_location_raw = bits.get(32)? as u64;
+    let first_location = convert_hint_offset(first_location_raw, hint_offset, hint_length)?;
+    if first_location >= file_length {
+        return None;
+    }
+    let delta_objects_bits = bits.get(16)?;
+    if !(1..=32).contains(&delta_objects_bits) {
+        return None;
+    }
+    let page_least_length = bits.get(32)? as u64;
+    if page_least_length == 0 {
+        return None;
+    }
+    let delta_page_length_bits = bits.get(16)?;
+    if !(1..=32).contains(&delta_page_length_bits) {
+        return None;
+    }
+    if !bits.skip(96) {
+        return None;
+    }
+    let shared_count_bits = bits.get(16)?;
+    if !(1..=32).contains(&shared_count_bits) {
+        return None;
+    }
+    let shared_id_bits = bits.get(16)?;
+    if !(1..=32).contains(&shared_id_bits) {
+        return None;
+    }
+    let shared_numerator_bits = bits.get(16)?;
+    if shared_numerator_bits > 32 {
+        return None;
+    }
+    bits.get(16)?;
+
+    if !has_bits(&bits, pages, delta_objects_bits)? {
+        return None;
+    }
+    let mut object_counts = vec![0u32; pages];
+    for count in &mut object_counts {
+        let delta = bits.get(delta_objects_bits)? as u64;
+        let total = object_least.checked_add(delta)?;
+        if total > MAX_COUNT {
+            return None;
+        }
+        *count = total as u32;
+    }
+    bits.align();
+
+    if !has_bits(&bits, pages, delta_page_length_bits)? {
+        return None;
+    }
+    let mut page_lengths = vec![0u64; pages];
+    for length in &mut page_lengths {
+        let delta = bits.get(delta_page_length_bits)? as u64;
+        *length = page_least_length.checked_add(delta)?;
+    }
+    bits.align();
+
+    let mut page_offsets = vec![0u64; pages];
+    let mut previous = first_page_end;
+    for index in 0..pages {
+        if index == first_page_index {
+            page_offsets[index] = first_location;
+            continue;
+        }
+        page_offsets[index] = previous;
+        previous = previous.checked_add(page_lengths[index])?;
+        if previous > file_length {
+            return None;
+        }
+    }
+    bits.align();
+
+    if !has_bits(&bits, pages, shared_count_bits)? {
+        return None;
+    }
+    let mut shared_counts = vec![0u32; pages];
+    for count in &mut shared_counts {
+        let value = bits.get(shared_count_bits)?;
+        if u64::from(value) > MAX_COUNT {
+            return None;
+        }
+        *count = value;
+    }
+    bits.align();
+
+    let mut first_page_shared = Vec::new();
+    for index in 0..=first_page_index {
+        let count = shared_counts[index] as usize;
+        if !has_bits(&bits, count, shared_id_bits)? {
+            return None;
+        }
+        let mut identifiers = Vec::with_capacity(count);
+        for _ in 0..count {
+            identifiers.push(bits.get(shared_id_bits)?);
+        }
+        if index == first_page_index {
+            first_page_shared = identifiers;
+        }
+    }
+
+    let shared_bit = stream.shared_offset.checked_mul(8)?;
+    if shared_bit > total_bits {
+        return None;
+    }
+    let mut shared_bits = BitReader::new(data);
+    if !shared_bits.seek(shared_bit) {
+        return None;
+    }
+
+    let first_shared_object = shared_bits.get(32)?;
+    if first_shared_object == 0 {
+        return None;
+    }
+    let first_shared_location_raw = shared_bits.get(32)? as u64;
+    let first_shared_location =
+        convert_hint_offset(first_shared_location_raw, hint_offset, hint_length)?;
+    let first_page_shared_groups = shared_bits.get(32)?;
+    let group_total = shared_bits.get(32)?;
+    if u64::from(group_total) > MAX_COUNT {
+        return None;
+    }
+    let group_object_bits = shared_bits.get(16)?;
+    if group_object_bits > 32 {
+        return None;
+    }
+    let group_least_length = shared_bits.get(32)? as u64;
+    let delta_group_length_bits = shared_bits.get(16)?;
+    if !(1..=32).contains(&delta_group_length_bits) {
+        return None;
+    }
+    if first_page_shared_groups > group_total {
+        return None;
+    }
+
+    let group_total_usize = group_total as usize;
+    if !has_bits(&shared_bits, group_total_usize, delta_group_length_bits)? {
+        return None;
+    }
+    let mut shared_groups = Vec::with_capacity(group_total_usize);
+    let mut previous = first_location;
+    for index in 0..group_total_usize {
+        if index == first_page_shared_groups as usize {
+            previous = first_shared_location;
+        }
+        let delta = shared_bits.get(delta_group_length_bits)? as u64;
+        let length = group_least_length.checked_add(delta)?;
+        let end = previous.checked_add(length)?;
+        if end > file_length {
+            return None;
+        }
+        shared_groups.push((previous, length));
+        previous = end;
+    }
+    shared_bits.align();
+
+    if !has_bits(&shared_bits, group_total_usize, 1)? {
+        return None;
+    }
+    let mut signatures = 0u64;
+    for _ in 0..group_total_usize {
+        signatures = signatures.checked_add(u64::from(shared_bits.get(1)?))?;
+    }
+    shared_bits.align();
+    if signatures > 0 {
+        let signature_bits = signatures.checked_mul(128)?;
+        let signature_bits = usize::try_from(signature_bits).ok()?;
+        if !shared_bits.skip(signature_bits) {
+            return None;
+        }
+        shared_bits.align();
+    }
+
+    if !has_bits(&shared_bits, group_total_usize, group_object_bits)? {
+        return None;
+    }
+    for _ in 0..group_total_usize {
+        shared_bits.get(group_object_bits)?;
+    }
+    shared_bits.align();
+
+    let _ = (page_offsets, first_shared_object);
+
+    Some(DecodedHints {
+        first_page_object,
+        first_page_object_count: object_counts[first_page_index],
+        first_page_offset: first_location,
+        first_page_shared,
+        shared_groups,
+    })
+}
+
+fn convert_hint_offset(raw: u64, hint_offset: u64, hint_length: u64) -> Option<u64> {
+    if raw >= hint_offset {
+        raw.checked_add(hint_length)
+    } else {
+        Some(raw)
+    }
+}
+
+fn has_bits(bits: &BitReader<'_>, count: usize, width: u32) -> Option<bool> {
+    let needed = (count as u64).checked_mul(u64::from(width))?;
+    Some(needed <= bits.remaining() as u64)
 }
 
 struct BitReader<'a> {
     data: &'a [u8],
     bit: usize,
-    order: BitOrder,
 }
 
 impl<'a> BitReader<'a> {
-    fn new(data: &'a [u8], order: BitOrder) -> Self {
-        Self {
-            data,
-            bit: 0,
-            order,
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, bit: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len() * 8 - self.bit
+    }
+
+    fn get(&mut self, width: u32) -> Option<u32> {
+        if width == 0 {
+            return Some(0);
         }
-    }
-
-    fn bits_left(&self) -> usize {
-        self.data.len().saturating_mul(8).saturating_sub(self.bit)
-    }
-
-    fn read(&mut self, count: u32) -> Option<u32> {
-        debug_assert!(count <= 32);
-        if count == 0 || self.bits_left() < count as usize {
+        if width > 32 || self.remaining() < width as usize {
             return None;
         }
-        let mut value: u32 = 0;
-        for index in 0..count {
-            let byte = *self.data.get(self.bit / 8)?;
-            let within = self.bit % 8;
-            let bit = match self.order {
-                BitOrder::Lsb => (byte >> within) & 1,
-                BitOrder::Msb => (byte >> (7 - within)) & 1,
-            };
+        let mut value = 0u32;
+        for _ in 0..width {
+            let byte = self.data[self.bit / 8];
+            let shift = 7 - (self.bit % 8);
+            value = (value << 1) | u32::from((byte >> shift) & 1);
             self.bit += 1;
-            match self.order {
-                BitOrder::Lsb => value |= u32::from(bit) << index,
-                BitOrder::Msb => value = (value << 1) | u32::from(bit),
-            }
         }
         Some(value)
     }
 
-    fn skip(&mut self, count: usize) -> Option<()> {
-        if self.bits_left() < count {
-            return None;
+    fn skip(&mut self, count: usize) -> bool {
+        if self.remaining() < count {
+            return false;
         }
         self.bit += count;
-        Some(())
+        true
     }
 
     fn align(&mut self) {
-        self.bit = self.bit.next_multiple_of(8);
+        let rem = self.bit % 8;
+        if rem != 0 {
+            self.bit += 8 - rem;
+        }
+    }
+
+    fn seek(&mut self, bit: usize) -> bool {
+        if bit > self.data.len() * 8 {
+            return false;
+        }
+        self.bit = bit;
+        true
     }
 }
 
-fn decode_delta_flags(
-    data: &[u8],
-    expected: usize,
-    file_length: u64,
-    order: BitOrder,
-) -> Option<Vec<u64>> {
-    let mut reader = BitReader::new(data, order);
-    let page_count = reader.read(32)? as usize;
-    if page_count != expected || page_count == 0 {
+fn first_linearization_dict(bytes: &[u8]) -> Option<Vec<(Vec<u8>, Value)>> {
+    let limit = bytes.len().min(4096);
+    let window = &bytes[..limit];
+    let mut search = 0;
+    while let Some(relative) = find_subslice(&window[search..], b"<<") {
+        let start = search + relative;
+        let mut scanner = Scanner::new(bytes, start);
+        if let Some(Value::Dict(entries)) = scanner.value(0) {
+            let linearized = entries
+                .iter()
+                .find(|(key, _)| key == b"Linearized")
+                .and_then(|(_, value)| value.as_number());
+            if linearized.is_some_and(|value| value > 0.0) {
+                return Some(entries);
+            }
+        }
+        search = start + 2;
+    }
+    None
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
         return None;
     }
-    let base = u64::from(reader.read(32)?);
-    if base >= file_length {
-        return None;
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+#[derive(Clone, Debug)]
+enum Value {
+    Int(i64),
+    Real(f64),
+    Name,
+    Array(Vec<Value>),
+    Dict(Vec<(Vec<u8>, Value)>),
+    Other,
+}
+
+impl Value {
+    fn as_int(&self) -> Option<i64> {
+        match self {
+            Value::Int(value) => Some(*value),
+            _ => None,
+        }
     }
-    let mut offsets = Vec::with_capacity(page_count);
-    let mut previous = base;
-    for _ in 0..page_count {
-        let delta_flag = reader.read(1)?;
-        let offset = if delta_flag == 0 {
-            previous
+
+    fn as_number(&self) -> Option<f64> {
+        match self {
+            Value::Int(value) => Some(*value as f64),
+            Value::Real(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    fn as_array(&self) -> Option<&[Value]> {
+        match self {
+            Value::Array(items) => Some(items),
+            _ => None,
+        }
+    }
+}
+
+struct Scanner<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Scanner<'a> {
+    fn new(bytes: &'a [u8], pos: usize) -> Self {
+        Self { bytes, pos }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_whitespace(&mut self) {
+        loop {
+            match self.peek() {
+                Some(byte) if is_whitespace(byte) => self.pos += 1,
+                Some(b'%') => {
+                    while let Some(byte) = self.peek() {
+                        self.pos += 1;
+                        if byte == b'\n' || byte == b'\r' {
+                            break;
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
+    fn keyword(&mut self, keyword: &[u8]) -> bool {
+        self.skip_whitespace();
+        if self.bytes[self.pos..].starts_with(keyword) {
+            self.pos += keyword.len();
+            true
         } else {
-            previous.checked_add(u64::from(reader.read(32)?))?
-        };
-        if offset >= file_length {
+            false
+        }
+    }
+
+    fn integer(&mut self) -> Option<i64> {
+        self.skip_whitespace();
+        let start = self.pos;
+        if matches!(self.peek(), Some(b'+') | Some(b'-')) {
+            self.pos += 1;
+        }
+        let digits = self.pos;
+        while matches!(self.peek(), Some(byte) if byte.is_ascii_digit()) {
+            self.pos += 1;
+        }
+        if self.pos == digits {
+            self.pos = start;
             return None;
         }
-        offsets.push(offset);
-        previous = offset;
-    }
-    Some(offsets)
-}
-
-/// Annex F.3 header: 288 bits, then `n` object-count deltas and `n`
-/// page-length deltas.  Offsets are reconstructed from `/E` and the lengths,
-/// and the first page's offset comes from header item 2.
-fn decode_annex_f(
-    data: &[u8],
-    expected: usize,
-    file_length: u64,
-    first_page_end: u64,
-    hint_stream_offset: u64,
-    hint_stream_length: u64,
-    order: BitOrder,
-) -> Option<Vec<u64>> {
-    let mut reader = BitReader::new(data, order);
-    if reader.bits_left() < 288 {
-        return None;
-    }
-    let least_objects = reader.read(32)?;
-    if least_objects == 0 || least_objects > 8_388_607 {
-        return None;
-    }
-    let raw_first_object = u64::from(reader.read(32)?);
-    // Values at or past the hint stream are stated as if the hint stream were
-    // absent; add its length to recover the real file offset (ISO 32000-1
-    // Annex F.4).
-    let first_page_offset = if raw_first_object >= hint_stream_offset {
-        raw_first_object.checked_add(hint_stream_length)?
-    } else {
-        raw_first_object
-    };
-    if first_page_offset >= file_length {
-        return None;
+        let raw = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
+        raw.parse().ok()
     }
 
-    let delta_objects_bits = reader.read(16)?;
-    if !(1..=32).contains(&delta_objects_bits) {
-        return None;
-    }
-    let least_page_length = reader.read(32)?;
-    if least_page_length == 0 {
-        return None;
-    }
-    let delta_page_length_bits = reader.read(16)?;
-    if !(1..=32).contains(&delta_page_length_bits) {
-        return None;
-    }
-    // Items 6-9 (page-offset minimum/bits, content-stream minimum/bits).
-    reader.skip(96)?;
-    let shared_object_bits = reader.read(16)?;
-    if !(1..=32).contains(&shared_object_bits) {
-        return None;
-    }
-    let shared_id_bits = reader.read(16)?;
-    if !(1..=32).contains(&shared_id_bits) {
-        return None;
-    }
-    let shared_numerator_bits = reader.read(16)?;
-    if shared_numerator_bits > 32 {
-        return None;
-    }
-    reader.skip(16)?;
-
-    // Object-count deltas: skip them, but bound the read.
-    let objects_bits = usize::try_from(delta_objects_bits)
-        .ok()?
-        .checked_mul(expected)?;
-    reader.skip(objects_bits)?;
-    reader.align();
-
-    let mut lengths = Vec::with_capacity(expected);
-    for _ in 0..expected {
-        let delta = reader.read(delta_page_length_bits)?;
-        lengths.push(u64::from(least_page_length).checked_add(u64::from(delta))?);
-    }
-
-    // Page offsets in file order: the first page sits at item 2's offset and
-    // the remaining pages follow `/E` in order (each page's length comes from
-    // the page-length delta table).
-    if expected == 0 {
-        return None;
-    }
-    let mut offsets = vec![0u64; expected];
-    offsets[0] = first_page_offset;
-    let mut cursor = first_page_end;
-    for index in 1..expected {
-        offsets[index] = cursor;
-        cursor = cursor.checked_add(lengths[index])?;
-    }
-    Some(offsets)
-}
-
-// ---------------------------------------------------------------------------
-// Minimal PDF token parsing
-// ---------------------------------------------------------------------------
-
-/// Finds the linearisation parameter dictionary.  Annex F puts it in the first
-/// indirect object, so only the file head is scanned.
-fn linearization_dictionary(bytes: &[u8]) -> Option<&[u8]> {
-    let window_end = bytes.len().min(4096);
-    let window = bytes.get(..window_end)?;
-    let marker = b"/Linearized";
-    let position = window
-        .windows(marker.len())
-        .position(|candidate| candidate == marker)?;
-    dictionary_around(bytes, position)
-}
-
-fn hint_stream_dictionary(bytes: &[u8], offset: u64) -> Option<&[u8]> {
-    let start = usize::try_from(offset).ok()?;
-    let tail = bytes.get(start..)?;
-    let position = tail.windows(2).position(|candidate| candidate == b"<<")?;
-    dictionary_around(tail, position)
-}
-
-/// Returns the `<< ... >>` slice enclosing `position`, skipping strings.
-fn dictionary_around(bytes: &[u8], position: usize) -> Option<&[u8]> {
-    let start = (0..=position.min(bytes.len().saturating_sub(1)))
-        .rev()
-        .find(|index| bytes.get(*index..index + 2) == Some(b"<<"))?;
-    let mut depth = 0usize;
-    let mut index = start;
-    while index + 1 < bytes.len() {
-        match &bytes[index..index + 2] {
-            b"<<" => {
-                depth += 1;
-                index += 2;
+    fn value(&mut self, depth: usize) -> Option<Value> {
+        if depth > MAX_DICT_DEPTH {
+            return None;
+        }
+        self.skip_whitespace();
+        match self.peek()? {
+            b'/' => {
+                self.pos += 1;
+                self.read_name();
+                Some(Value::Name)
             }
-            b">>" => {
-                depth = depth.checked_sub(1)?;
-                index += 2;
-                if depth == 0 {
-                    return bytes.get(start..index);
+            b'<' => {
+                if self.bytes.get(self.pos + 1) == Some(&b'<') {
+                    self.pos += 2;
+                    Some(Value::Dict(self.read_dict(depth + 1)?))
+                } else {
+                    self.pos += 1;
+                    self.skip_hex_string();
+                    Some(Value::Other)
                 }
             }
-            b"(" => {
-                index = skip_literal_string(bytes, index)?;
+            b'[' => {
+                self.pos += 1;
+                let mut items = Vec::new();
+                loop {
+                    self.skip_whitespace();
+                    if self.peek()? == b']' {
+                        self.pos += 1;
+                        break;
+                    }
+                    items.push(self.value(depth + 1)?);
+                    if items.len() > MAX_COUNT as usize {
+                        return None;
+                    }
+                }
+                Some(Value::Array(items))
             }
-            _ => index += 1,
-        }
-    }
-    None
-}
-
-fn skip_literal_string(bytes: &[u8], mut index: usize) -> Option<usize> {
-    // `bytes[index]` is '('.
-    index += 1;
-    let mut depth = 1usize;
-    while let Some(&byte) = bytes.get(index) {
-        match byte {
-            b'\\' => index += 2,
             b'(' => {
-                depth += 1;
-                index += 1;
+                self.pos += 1;
+                self.skip_literal_string();
+                Some(Value::Other)
             }
-            b')' => {
-                depth -= 1;
-                index += 1;
-                if depth == 0 {
-                    return Some(index);
+            b'+' | b'-' | b'.' | b'0'..=b'9' => self.number(),
+            _ => {
+                self.read_keyword();
+                Some(Value::Other)
+            }
+        }
+    }
+
+    fn number(&mut self) -> Option<Value> {
+        self.skip_whitespace();
+        let start = self.pos;
+        if matches!(self.peek(), Some(b'+') | Some(b'-')) {
+            self.pos += 1;
+        }
+        let mut seen_dot = false;
+        while let Some(byte) = self.peek() {
+            if byte.is_ascii_digit() {
+                self.pos += 1;
+            } else if byte == b'.' && !seen_dot {
+                seen_dot = true;
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            self.pos = start;
+            return None;
+        }
+        let raw = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
+        if seen_dot {
+            raw.parse().ok().map(Value::Real)
+        } else {
+            raw.parse().ok().map(Value::Int)
+        }
+    }
+
+    fn read_dict(&mut self, depth: usize) -> Option<Vec<(Vec<u8>, Value)>> {
+        let mut entries = Vec::new();
+        loop {
+            self.skip_whitespace();
+            if self.peek()? == b'>' && self.bytes.get(self.pos + 1) == Some(&b'>') {
+                self.pos += 2;
+                break;
+            }
+            if self.peek()? != b'/' {
+                return None;
+            }
+            self.pos += 1;
+            let key = self.read_name();
+            let value = self.value(depth)?;
+            entries.push((key, value));
+            if entries.len() > MAX_COUNT as usize {
+                return None;
+            }
+        }
+        Some(entries)
+    }
+
+    fn read_name(&mut self) -> Vec<u8> {
+        let start = self.pos;
+        while let Some(byte) = self.peek() {
+            if is_whitespace(byte) || is_delimiter(byte) {
+                break;
+            }
+            self.pos += 1;
+        }
+        self.bytes[start..self.pos].to_vec()
+    }
+
+    fn read_keyword(&mut self) {
+        let start = self.pos;
+        while let Some(byte) = self.peek() {
+            if is_whitespace(byte) || is_delimiter(byte) {
+                break;
+            }
+            self.pos += 1;
+        }
+        if self.pos == start {
+            self.pos += 1;
+        }
+    }
+
+    fn skip_hex_string(&mut self) {
+        while let Some(byte) = self.peek() {
+            self.pos += 1;
+            if byte == b'>' {
+                break;
+            }
+        }
+    }
+
+    fn skip_literal_string(&mut self) {
+        let mut depth = 1usize;
+        while let Some(byte) = self.peek() {
+            self.pos += 1;
+            match byte {
+                b'\\' => self.pos += 1,
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
                 }
+                _ => {}
             }
-            _ => index += 1,
         }
     }
-    None
 }
 
-fn find_key<'a>(dict: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
-    let mut search = 0usize;
-    while let Some(found) = dict
-        .get(search..)?
-        .windows(key.len() + 1)
-        .position(|candidate| candidate[0] == b'/' && &candidate[1..] == key)
-    {
-        let start = search + found + 1 + key.len();
-        let next = dict.get(start)?;
-        if is_token_end(*next) {
-            return dict.get(start..);
-        }
-        search = start;
-    }
-    None
+fn is_whitespace(byte: u8) -> bool {
+    matches!(byte, b'\0' | b'\t' | b'\n' | b'\x0c' | b'\r' | b' ')
 }
 
-fn is_token_end(byte: u8) -> bool {
+fn is_delimiter(byte: u8) -> bool {
     matches!(
         byte,
-        b' ' | b'\t' | b'\r' | b'\n' | b'\x0c' | b'/' | b'>' | b']' | b'[' | b'<' | b'(' | b')'
+        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
     )
-}
-
-fn dict_int(dict: &[u8], key: &[u8]) -> Option<u64> {
-    let rest = find_key(dict, key)?;
-    parse_u64(rest)
-}
-
-fn parse_u64(rest: &[u8]) -> Option<u64> {
-    let mut index = 0usize;
-    while matches!(
-        rest.get(index),
-        Some(b' ' | b'\t' | b'\r' | b'\n' | b'\x0c')
-    ) {
-        index += 1;
-    }
-    let begin = index;
-    while matches!(rest.get(index), Some(b'0'..=b'9')) {
-        index += 1;
-    }
-    if index == begin {
-        return None;
-    }
-    let text = std::str::from_utf8(rest.get(begin..index)?).ok()?;
-    text.parse().ok()
-}
-
-/// Parses `/H [ offset length ]`.
-fn dict_int_pair(dict: &[u8], key: &[u8]) -> Option<(u64, u64)> {
-    let rest = find_key(dict, key)?;
-    let mut index = 0usize;
-    while matches!(
-        rest.get(index),
-        Some(b' ' | b'\t' | b'\r' | b'\n' | b'\x0c')
-    ) {
-        index += 1;
-    }
-    if rest.get(index) != Some(&b'[') {
-        return None;
-    }
-    let inner = rest.get(index + 1..)?;
-    let first = parse_u64(inner)?;
-    // Advance past the first number and any whitespace.
-    let mut consumed = 0usize;
-    while matches!(inner.get(consumed), Some(b'0'..=b'9')) {
-        consumed += 1;
-    }
-    let rest = inner.get(consumed..)?;
-    let second = parse_u64(rest)?;
-    Some((first, second))
-}
-
-// ---------------------------------------------------------------------------
-// Hint stream extraction
-// ---------------------------------------------------------------------------
-
-fn read_hint_stream(bytes: &[u8], offset: u64) -> Option<Vec<u8>> {
-    let start = usize::try_from(offset).ok()?;
-    let tail = bytes.get(start..)?;
-    let dict = hint_stream_dictionary(bytes, offset)?;
-    let dict_end = dict.as_ptr() as usize - tail.as_ptr() as usize + dict.len();
-    let after_dict = tail.get(dict_end..)?;
-    let stream_keyword = after_dict
-        .windows(6)
-        .position(|candidate| candidate == b"stream")?;
-    let mut data_start = dict_end + stream_keyword + 6;
-    // The keyword is followed by CRLF or LF only.
-    if tail.get(data_start) == Some(&b'\r') {
-        data_start += 1;
-    }
-    if tail.get(data_start) == Some(&b'\n') {
-        data_start += 1;
-    }
-
-    let length = dict_int(dict, b"Length")
-        .and_then(|value| usize::try_from(value).ok())
-        .filter(|length| {
-            data_start
-                .checked_add(*length)
-                .is_some_and(|end| end <= tail.len())
-        });
-    let raw = match length {
-        Some(length) => tail.get(data_start..data_start + length)?.to_vec(),
-        None => {
-            // Fall back to the single `endstream` fence, bounded by the file.
-            let fence = tail
-                .get(data_start..)?
-                .windows(9)
-                .position(|candidate| candidate == b"endstream")?;
-            tail.get(data_start..data_start + fence)?.to_vec()
-        }
-    };
-
-    let filters = parse_filters(dict);
-    decode_with_filters(raw, filters)
-}
-
-fn parse_filters(dict: &[u8]) -> Vec<Vec<u8>> {
-    let Some(rest) = find_key(dict, b"Filter") else {
-        return Vec::new();
-    };
-    let mut filters = Vec::new();
-    let mut index = 0usize;
-    while let Some(&byte) = rest.get(index) {
-        if byte == b'/' {
-            let begin = index + 1;
-            let mut end = begin;
-            while matches!(rest.get(end), Some(value) if !is_token_end(*value)) {
-                end += 1;
-            }
-            if let Some(name) = rest.get(begin..end) {
-                filters.push(name.to_vec());
-            }
-            index = end;
-        } else if byte == b']' {
-            break;
-        } else {
-            index += 1;
-        }
-    }
-    filters
-}
-
-fn decode_with_filters(raw: Vec<u8>, filters: Vec<Vec<u8>>) -> Option<Vec<u8>> {
-    if filters.is_empty() {
-        return Some(raw);
-    }
-    let mut dict = Dictionary::new();
-    if filters.len() == 1 {
-        dict.set("Filter", Object::Name(filters[0].clone().into()));
-    } else {
-        let names = filters
-            .into_iter()
-            .map(|name| Object::Name(name.into()))
-            .collect();
-        dict.set("Filter", Object::Array(names));
-    }
-    let stream = Stream::new(dict, raw);
-    stream
-        .get_plain_content_with_limit(DEFAULT_MAX_DECOMPRESSED_SIZE)
-        .ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Appends `count` bits of `value` in read order to an LSB-first stream.
-    fn push_bits(bits: &mut Vec<bool>, value: u32, count: u32) {
-        for index in 0..count {
-            bits.push((value >> index) & 1 == 1);
+    fn build_lin(
+        length: u64,
+        hint_offset: u64,
+        hint_length: u64,
+        first_object: u64,
+        first_page_end: u64,
+        page_count: u32,
+        main_xref: u64,
+    ) -> Vec<u8> {
+        format!(
+            "1 0 obj\n<< /Linearized 1 /L {length:010} /H [{hint_offset:010} {hint_length:010}] \
+/O {first_object:010} /E {first_page_end:010} /N {page_count:02} /T {main_xref:010} >>\nendobj\n"
+        )
+        .into_bytes()
+    }
+
+    fn build_prefix(page_count: u32) -> (Vec<u8>, u64, u64, u64) {
+        let mut prefix = Vec::new();
+        prefix.extend_from_slice(b"%PDF-1.7\n");
+        prefix.extend_from_slice(&build_lin(0, 0, 0, 0, 0, page_count, 0));
+        prefix.extend_from_slice(b"xref\n0 4\n0000000000 65535 f \n");
+        let page_object_offset = prefix.len() as u64;
+        prefix.extend_from_slice(b"5 0 obj\n<< /Type /Page >>\nendobj\n");
+        prefix.extend_from_slice(b"6 0 obj\n<< /Length 0 >>\nstream\nendstream\nendobj\n");
+        let first_page_end = prefix.len() as u64;
+        prefix.extend_from_slice(b"rest\n");
+        let hint_offset = prefix.len() as u64;
+        (prefix, page_object_offset, first_page_end, hint_offset)
+    }
+
+    struct BitWriter {
+        bytes: Vec<u8>,
+        bit: usize,
+    }
+
+    impl BitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                bit: 0,
+            }
+        }
+
+        fn put(&mut self, value: u64, width: u32) {
+            if width > 64 {
+                for _ in 0..width {
+                    self.put_bit(0);
+                }
+                return;
+            }
+            for shift in (0..width).rev() {
+                let bit = ((value >> shift) & 1) as u8;
+                self.put_bit(bit);
+            }
+        }
+
+        fn put_bit(&mut self, bit: u8) {
+            if self.bit % 8 == 0 {
+                self.bytes.push(0);
+            }
+            let index = self.bytes.len() - 1;
+            let shift = 7 - (self.bit % 8);
+            self.bytes[index] |= bit << shift;
+            self.bit += 1;
+        }
+
+        fn align(&mut self) {
+            let rem = self.bit % 8;
+            if rem != 0 {
+                self.bit += 8 - rem;
+            }
         }
     }
 
-    fn pack_lsb(bits: &[bool]) -> Vec<u8> {
-        let mut bytes = vec![0u8; bits.len().div_ceil(8)];
-        for (index, bit) in bits.iter().enumerate() {
-            if *bit {
-                bytes[index / 8] |= 1 << (index % 8);
-            }
-        }
+    const SHARED_GROUP_LENGTH: u64 = 40;
+
+    fn make_hint_content(first_object_location: u64, shared_location_raw: u64) -> (Vec<u8>, usize) {
+        let mut writer = BitWriter::new();
+        writer.put(3, 32);
+        writer.put(first_object_location, 32);
+        writer.put(2, 16);
+        writer.put(100, 32);
+        writer.put(4, 16);
+        writer.put(0, 96);
+        writer.put(2, 16);
+        writer.put(4, 16);
+        writer.put(0, 16);
+        writer.put(1, 16);
+        writer.put(0, 2);
+        writer.align();
+        writer.put(5, 4);
+        writer.align();
+        writer.put(1, 2);
+        writer.align();
+        writer.put(0, 4);
+        writer.align();
+        let shared_offset = writer.bytes.len();
+        writer.put(20, 32);
+        writer.put(shared_location_raw, 32);
+        writer.put(0, 32);
+        writer.put(1, 32);
+        writer.put(0, 16);
+        writer.put(SHARED_GROUP_LENGTH, 32);
+        writer.put(4, 16);
+        writer.put(0, 4);
+        writer.align();
+        writer.put(0, 1);
+        writer.align();
+        (writer.bytes, shared_offset)
+    }
+
+    fn hint_object_length(content: &[u8], shared_offset: usize) -> u64 {
+        let header = format!(
+            "2 0 obj\n<< /Length {} /S {} >>\nstream\n",
+            content.len(),
+            shared_offset
+        );
+        (header.len() + content.len() + b"\nendstream\nendobj\n".len()) as u64
+    }
+
+    fn assemble(
+        prefix: Vec<u8>,
+        first_page_end: u64,
+        content: &[u8],
+        shared_offset: usize,
+        page_count: u32,
+        hint_length_override: Option<u64>,
+    ) -> Vec<u8> {
+        let header_length = b"%PDF-1.7\n".len();
+        let placeholder_length = build_lin(0, 0, 0, 0, 0, page_count, 0).len();
+        let hint_offset = prefix.len() as u64;
+
+        let mut hint_object = Vec::new();
+        hint_object.extend_from_slice(
+            format!(
+                "2 0 obj\n<< /Length {} /S {} >>\nstream\n",
+                content.len(),
+                shared_offset
+            )
+            .as_bytes(),
+        );
+        hint_object.extend_from_slice(content);
+        hint_object.extend_from_slice(b"\nendstream\nendobj\n");
+        let hint_length = hint_object.len() as u64;
+
+        let mut bytes = prefix;
+        bytes.extend_from_slice(&hint_object);
+        let main_xref = bytes.len() as u64;
+        bytes.extend_from_slice(
+            b"xref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 1 >>\nstartxref\n0\n%%EOF\n",
+        );
+        let total = bytes.len() as u64;
+
+        let linearization_dictionary = build_lin(
+            total,
+            hint_offset,
+            hint_length_override.unwrap_or(hint_length),
+            5,
+            first_page_end,
+            page_count,
+            main_xref,
+        );
+        assert_eq!(linearization_dictionary.len(), placeholder_length);
+        bytes[header_length..header_length + linearization_dictionary.len()]
+            .copy_from_slice(&linearization_dictionary);
         bytes
     }
 
-    /// Compact page-offset table: page count, base offset, then a one-bit
-    /// delta flag and (when set) a 32-bit delta per page.
-    fn delta_flag_table(base: u64, offsets: &[u64]) -> Vec<u8> {
-        let mut bits = Vec::new();
-        push_bits(&mut bits, offsets.len() as u32, 32);
-        push_bits(&mut bits, base as u32, 32);
-        let mut previous = base;
-        for (index, offset) in offsets.iter().enumerate() {
-            if index == 0 || *offset == previous {
-                bits.push(false);
-            } else {
-                bits.push(true);
-                push_bits(&mut bits, (offset - previous) as u32, 32);
-            }
-            previous = *offset;
-        }
-        pack_lsb(&bits)
-    }
-
-    struct Builder {
+    struct Fixture {
         bytes: Vec<u8>,
-        length_pos: usize,
-        hint_offset_pos: usize,
-        hint_length_pos: usize,
-        o_pos: usize,
-        e_pos: usize,
-        n_pos: usize,
-        t_pos: usize,
+        page_object_offset: u64,
+        first_page_end: u64,
+        hint_offset: u64,
+        hint_length: u64,
+        shared_start: u64,
     }
 
-    impl Builder {
-        fn patch(&mut self, position: usize, width: usize, value: u64) {
-            let text = format!("{value:0width$}");
-            self.bytes[position..position + width].copy_from_slice(text.as_bytes());
-        }
-
-        fn finish(
-            mut self,
-            hint_offset: usize,
-            hint_length: usize,
-            first_page_end: usize,
-            main_xref: usize,
-            pages: u64,
-        ) -> Vec<u8> {
-            let total = self.bytes.len() as u64;
-            self.patch(self.length_pos, 10, total);
-            self.patch(self.hint_offset_pos, 10, hint_offset as u64);
-            self.patch(self.hint_length_pos, 10, hint_length as u64);
-            self.patch(self.o_pos, 10, 8);
-            self.patch(self.e_pos, 10, first_page_end as u64);
-            self.patch(self.n_pos, 10, pages);
-            self.patch(self.t_pos, 10, main_xref as u64);
-            self.bytes
-        }
-    }
-
-    /// Builds a buffer that carries a valid `/Linearized` dictionary and a
-    /// hint stream using the compact delta-flag table.  The declared page
-    /// offsets have no objects behind them; only the ranges are exercised.
-    fn linearized_fixture(offsets: &[u64]) -> Vec<u8> {
-        let mut bytes = b"%PDF-1.4\n".to_vec();
-        let dict = format!(
-            "1 0 obj\n<</Linearized 1/L {}/H [{} {}]/O {}/E {}/N {}/T {}>>\nendobj\n",
-            "0000000000",
-            "0000000000",
-            "0000000000",
-            "0000000000",
-            "0000000000",
-            "0000000000",
-            "0000000000"
-        );
-        let dict_start = bytes.len();
-        bytes.extend_from_slice(dict.as_bytes());
-        let length_pos = dict_start + dict.find("/L ").unwrap() + 3;
-        let h_start = dict_start + dict.find("/H [").unwrap() + 4;
-        let hint_offset_pos = h_start;
-        let hint_length_pos = h_start + 11;
-        let o_pos = dict_start + dict.find("/O ").unwrap() + 3;
-        let e_pos = dict_start + dict.find("/E ").unwrap() + 3;
-        let n_pos = dict_start + dict.find("/N ").unwrap() + 3;
-        let t_pos = dict_start + dict.find("/T ").unwrap() + 3;
-        let mut builder = Builder {
+    fn valid_fixture() -> Fixture {
+        let (prefix, page_object_offset, first_page_end, hint_offset) = build_prefix(1);
+        let (content, shared_offset) = make_hint_content(page_object_offset, hint_offset);
+        let hint_length = hint_object_length(&content, shared_offset);
+        let bytes = assemble(prefix, first_page_end, &content, shared_offset, 1, None);
+        Fixture {
             bytes,
-            length_pos,
-            hint_offset_pos,
-            hint_length_pos,
-            o_pos,
-            e_pos,
-            n_pos,
-            t_pos,
-        };
-
-        // First-page section padding, up to the first declared object.
-        let first_page_end = offsets.first().copied().unwrap_or(200) as usize + 40;
-        while builder.bytes.len() < first_page_end {
-            builder.bytes.push(b' ');
-        }
-
-        let table = delta_flag_table(offsets.first().copied().unwrap_or(100), offsets);
-        let hint_offset = builder.bytes.len();
-        let hint = format!(
-            "30 0 obj\n<</S {}/T 0/Length {}>>\nstream\n",
-            table.len(),
-            table.len()
-        );
-        builder.bytes.extend_from_slice(hint.as_bytes());
-        builder.bytes.extend_from_slice(&table);
-        builder.bytes.extend_from_slice(b"\nendstream\nendobj\n");
-        let hint_length = builder.bytes.len() - hint_offset;
-
-        let main_xref = builder.bytes.len() + 20;
-        while builder.bytes.len() < main_xref {
-            builder.bytes.push(b' ');
-        }
-        builder
-            .bytes
-            .extend_from_slice(b"xref\n0 1\n0000000000 65535 f \n");
-        builder
-            .bytes
-            .extend_from_slice(b"trailer\n<</Size 1>>\nstartxref\n");
-        builder
-            .bytes
-            .extend_from_slice(format!("{main_xref}\n%%EOF\n").as_bytes());
-
-        builder.finish(
+            page_object_offset,
+            first_page_end,
             hint_offset,
             hint_length,
-            first_page_end,
-            main_xref,
-            offsets.len() as u64,
-        )
-    }
-
-    fn plain_pdf() -> Vec<u8> {
-        b"%PDF-1.4\n\
-1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n\
-2 0 obj<</Type/Pages/Kids[]/Count 0>>endobj\n\
-trailer<</Root 1 0 R/Size 3>>\n%%EOF\n"
-            .to_vec()
-    }
-
-    #[test]
-    fn decodes_linearization_dictionary_and_delta_flag_table() {
-        let offsets = [110u64, 130, 150];
-        let bytes = linearized_fixture(&offsets);
-        let hints = linearization_hints(&bytes).expect("linearised fixture decodes");
-        assert_eq!(hints.file_length, bytes.len() as u64);
-        assert_eq!(hints.page_count, 3);
-        assert_eq!(hints.page_offsets, offsets.to_vec());
-        assert_eq!(
-            hints.hint_stream_offset + hints.hint_stream_length <= hints.file_length,
-            true
-        );
-        assert!(hints.main_xref_offset < hints.file_length);
-    }
-
-    #[test]
-    fn non_linearised_file_has_no_hints() {
-        assert!(linearization_hints(&plain_pdf()).is_none());
-    }
-
-    #[test]
-    fn malformed_hint_streams_fall_back_to_none() {
-        let offsets = [110u64, 130, 150];
-        let bytes = linearized_fixture(&offsets);
-        let hints = linearization_hints(&bytes).expect("baseline decodes");
-
-        // Truncate inside the hint stream object.
-        let cut = hints.hint_stream_offset as usize + 10;
-        assert!(linearization_hints(&bytes[..cut]).is_none());
-
-        // Truncate just after the stream data, dropping `endstream`/`endobj`.
-        let cut = hints.hint_stream_offset as usize + hints.hint_stream_length as usize;
-        assert!(linearization_hints(&bytes[..cut]).is_none());
-
-        // A declared hint length that runs past the file is rejected.
-        let mut overlong = bytes.clone();
-        let hint_offset = hints.hint_stream_offset as usize;
-        let hint_length_pos = {
-            let text = String::from_utf8_lossy(&overlong);
-            text[..hint_offset].rfind("/H [").unwrap() + 4 + 11
-        };
-        overlong[hint_length_pos..hint_length_pos + 10].copy_from_slice(b"9999999999");
-        assert!(linearization_hints(&overlong).is_none());
-
-        // Corrupt the page count in the table header.
-        let mut corrupt = bytes.clone();
-        let table_start = corrupt
-            .windows(6)
-            .position(|candidate| candidate == b"stream")
-            .map(|position| position + 7)
-            .unwrap();
-        corrupt[table_start] ^= 0xff;
-        assert!(linearization_hints(&corrupt).is_none());
-    }
-
-    #[test]
-    fn needed_ranges_start_with_first_page_and_end_with_xref() {
-        let offsets = [110u64, 130, 150, 170];
-        let bytes = linearized_fixture(&offsets);
-        let hints = linearization_hints(&bytes).expect("linearised fixture decodes");
-        let ranges = needed_ranges(&hints, 3);
-        assert!(!ranges.is_empty());
-        assert_eq!(ranges.first().copied(), Some((0, hints.first_page_end)));
-        let last = ranges.last().copied().unwrap();
-        assert_eq!(last.0, hints.main_xref_offset);
-        assert_eq!(last.1, hints.file_length - hints.main_xref_offset);
-        for (start, length) in &ranges {
-            assert!(start.saturating_add(*length) <= hints.file_length);
+            shared_start: hint_offset + hint_length,
         }
+    }
+
+    #[test]
+    fn parses_a_hand_built_linearized_fixture() {
+        let fixture = valid_fixture();
+        let linearization = linearization(&fixture.bytes).expect("linearized document");
+
+        assert_eq!(linearization.file_length, fixture.bytes.len() as u64);
+        assert_eq!(linearization.first_page_end, fixture.first_page_end);
+        assert_eq!(linearization.hint_offset, fixture.hint_offset);
+        assert_eq!(linearization.hint_length, fixture.hint_length);
+        assert_eq!(linearization.page_count, 1);
+        assert!(linearization.main_xref_offset > 0);
+        assert!(linearization.main_xref_offset < linearization.file_length);
+        assert_eq!(
+            linearization.first_page_objects,
+            vec![
+                (5, fixture.page_object_offset),
+                (6, fixture.page_object_offset),
+                (7, fixture.page_object_offset),
+            ]
+        );
+
+        let ranges = linearization.needed_ranges();
+        assert!(!ranges.is_empty());
+        assert_eq!(ranges[0].0, 0);
+        for pair in ranges.windows(2) {
+            assert!(
+                pair[0].1 <= pair[1].0,
+                "ranges overlap or are unsorted: {pair:?}"
+            );
+        }
+        let covers = |start: u64, end: u64| {
+            ranges
+                .iter()
+                .any(|&(range_start, range_end)| range_start <= start && range_end >= end)
+        };
+        assert!(covers(0, fixture.first_page_end), "first page section");
+        assert!(
+            covers(
+                fixture.hint_offset,
+                fixture.hint_offset + fixture.hint_length
+            ),
+            "hint stream"
+        );
+        assert!(
+            covers(
+                fixture.shared_start,
+                fixture.shared_start + SHARED_GROUP_LENGTH
+            ),
+            "shared object group"
+        );
+        assert!(
+            covers(fixture.page_object_offset, fixture.page_object_offset + 1),
+            "first page object"
+        );
+    }
+
+    #[test]
+    fn rejects_a_hint_length_past_eof() {
+        let (prefix, page_object_offset, first_page_end, hint_offset) = build_prefix(1);
+        let (content, shared_offset) = make_hint_content(page_object_offset, hint_offset);
+        let bytes = assemble(
+            prefix,
+            first_page_end,
+            &content,
+            shared_offset,
+            1,
+            Some(9_999_999_999),
+        );
+        assert!(linearization(&bytes).is_none());
+    }
+
+    #[test]
+    fn rejects_a_zero_page_count() {
+        let (prefix, page_object_offset, first_page_end, hint_offset) = build_prefix(0);
+        let (content, shared_offset) = make_hint_content(page_object_offset, hint_offset);
+        let bytes = assemble(prefix, first_page_end, &content, shared_offset, 0, None);
+        assert!(linearization(&bytes).is_none());
+    }
+
+    #[test]
+    fn truncated_hint_tables_never_panic_and_yield_empty_ranges() {
+        let (prefix, page_object_offset, first_page_end, hint_offset) = build_prefix(1);
+        let (content, shared_offset) = make_hint_content(page_object_offset, hint_offset);
+        for length in 0..content.len() {
+            let bytes = assemble(
+                prefix.clone(),
+                first_page_end,
+                &content[..length],
+                shared_offset,
+                1,
+                None,
+            );
+            if let Some(linearization) = linearization(&bytes) {
+                assert!(
+                    linearization.needed_ranges().is_empty(),
+                    "truncation to {length} bytes produced ranges"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_non_linearized_document_has_no_hints() {
+        use lopdf::{dictionary, Document, Object, Stream};
+
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let content_id = document.add_object(Stream::new(dictionary! {}, b"q Q".to_vec()));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+
+        assert!(linearization(&bytes).is_none());
+        assert!(linearization(&bytes).map_or(true, |lin| lin.needed_ranges().is_empty()));
     }
 }

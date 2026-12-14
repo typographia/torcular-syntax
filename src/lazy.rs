@@ -12,8 +12,23 @@ use std::sync::Mutex;
 
 use lopdf::{Document, LoadOptions, Object, ObjectId, RangeSource, Reader, Result};
 
-use crate::linearization::{linearization_hints, LinearizationHints};
 use crate::DEFAULT_MAX_DECOMPRESSED_SIZE;
+
+/// How the open path treats a damaged cross-reference section.
+///
+/// `Strict` is the default and keeps today's behaviour: the stored table is
+/// used when it resolves, and the single existing rebuild-by-scanning path is
+/// attempted only when it does not.
+///
+/// `Scan` asks for that same rebuild up front (`LoadOptions::force_reconstruct`)
+/// even when the stored table resolves.  It does **not** add a second recovery
+/// mechanism; the only recovery path is the one already in the reader.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RecoveryPolicy {
+    #[default]
+    Strict,
+    Scan,
+}
 
 /// A lazily parsed PDF.
 ///
@@ -35,11 +50,12 @@ impl std::fmt::Debug for LazyDocument {
     }
 }
 
-fn options(password: Option<&str>) -> LoadOptions {
+fn options(password: Option<&str>, policy: RecoveryPolicy) -> LoadOptions {
     LoadOptions {
         max_decompressed_size: Some(DEFAULT_MAX_DECOMPRESSED_SIZE),
         intern_dictionaries: true,
         password: password.map(str::to_string),
+        force_reconstruct: policy == RecoveryPolicy::Scan,
         ..LoadOptions::default()
     }
 }
@@ -53,16 +69,35 @@ impl LazyDocument {
         Self::open_file_with_password(path, None)
     }
 
+    /// Like [`LazyDocument::open_file`], choosing the cross-reference recovery
+    /// policy.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_file_with_policy(path: impl AsRef<Path>, policy: RecoveryPolicy) -> Result<Self> {
+        Self::open_file_with_password_and_policy(path, None, policy)
+    }
+
     /// Like [`LazyDocument::open_file`], with a password for encrypted PDFs.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_file_with_password(path: impl AsRef<Path>, password: Option<&str>) -> Result<Self> {
+        Self::open_file_with_password_and_policy(path, password, RecoveryPolicy::Strict)
+    }
+
+    /// Like [`LazyDocument::open_file_with_password`], choosing the
+    /// cross-reference recovery policy.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_file_with_password_and_policy(
+        path: impl AsRef<Path>,
+        password: Option<&str>,
+        policy: RecoveryPolicy,
+    ) -> Result<Self> {
         let file = std::fs::File::open(path)?;
         let length = file.metadata()?.len() as usize;
         let source = FileRangeSource {
             file: Mutex::new(file),
             length,
         };
-        let reader = Reader::with_range_source(Box::new(source), options(password)).read_shell()?;
+        let reader =
+            Reader::with_range_source(Box::new(source), options(password, policy)).read_shell()?;
         Ok(Self { reader })
     }
 
@@ -70,17 +105,14 @@ impl LazyDocument {
     /// unused objects are not parsed; a file source is preferable for large
     /// documents.
     pub fn open_bytes(bytes: Vec<u8>) -> Result<Self> {
-        let reader = Reader::owned_with_options(bytes, options(None)).read_shell()?;
-        Ok(Self { reader })
+        Self::open_bytes_with_policy(bytes, RecoveryPolicy::Strict)
     }
 
-    /// Opens an in-memory buffer and, when it is linearised, returns the
-    /// decoded Annex F hints alongside the reader.  A non-linearised file
-    /// yields `None` and behaves exactly like [`LazyDocument::open_bytes`].
-    pub fn open_with_hints(bytes: Vec<u8>) -> Result<(Self, Option<LinearizationHints>)> {
-        let hints = linearization_hints(&bytes);
-        let document = Self::open_bytes(bytes)?;
-        Ok((document, hints))
+    /// Like [`LazyDocument::open_bytes`], choosing the cross-reference recovery
+    /// policy.
+    pub fn open_bytes_with_policy(bytes: Vec<u8>, policy: RecoveryPolicy) -> Result<Self> {
+        let reader = Reader::owned_with_options(bytes, options(None, policy)).read_shell()?;
+        Ok(Self { reader })
     }
 
     /// The eager shell: catalog, page tree, page dictionaries and `/Info`.
@@ -752,8 +784,7 @@ mod tests {
         let mut document = Document::new();
         let pages_id = document.new_object_id();
         let content_id = document.add_object(Stream::new(dictionary! {}, b"q Q".to_vec()));
-        let sibling_content_id =
-            document.add_object(Stream::new(dictionary! {}, b"q Q".to_vec()));
+        let sibling_content_id = document.add_object(Stream::new(dictionary! {}, b"q Q".to_vec()));
         let first = document.add_object(dictionary! {
             "Type" => "Page",
             "Parent" => pages_id,

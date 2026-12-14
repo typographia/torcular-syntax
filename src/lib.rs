@@ -11,8 +11,8 @@
 pub mod lazy;
 pub mod linearization;
 
-pub use lazy::LazyDocument;
-pub use linearization::{linearization_hints, needed_ranges, LinearizationHints};
+pub use lazy::{LazyDocument, RecoveryPolicy};
+pub use linearization::{linearization, Linearization};
 pub use lopdf;
 pub use lopdf::{
     Dictionary, Document, Error, IncrementalDocument, LoadOptions, Object, ObjectId, PdfName,
