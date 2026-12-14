@@ -9,8 +9,10 @@
 //! expose a different object model, only this crate's public surface changes.
 
 pub mod lazy;
+pub mod linearization;
 
 pub use lazy::LazyDocument;
+pub use linearization::{linearization_hints, needed_ranges, LinearizationHints};
 pub use lopdf;
 pub use lopdf::{
     Dictionary, Document, Error, IncrementalDocument, LoadOptions, Object, ObjectId, PdfName,

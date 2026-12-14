@@ -12,6 +12,7 @@ use std::sync::Mutex;
 
 use lopdf::{Document, LoadOptions, Object, ObjectId, RangeSource, Reader, Result};
 
+use crate::linearization::{linearization_hints, LinearizationHints};
 use crate::DEFAULT_MAX_DECOMPRESSED_SIZE;
 
 /// A lazily parsed PDF.
@@ -71,6 +72,15 @@ impl LazyDocument {
     pub fn open_bytes(bytes: Vec<u8>) -> Result<Self> {
         let reader = Reader::owned_with_options(bytes, options(None)).read_shell()?;
         Ok(Self { reader })
+    }
+
+    /// Opens an in-memory buffer and, when it is linearised, returns the
+    /// decoded Annex F hints alongside the reader.  A non-linearised file
+    /// yields `None` and behaves exactly like [`LazyDocument::open_bytes`].
+    pub fn open_with_hints(bytes: Vec<u8>) -> Result<(Self, Option<LinearizationHints>)> {
+        let hints = linearization_hints(&bytes);
+        let document = Self::open_bytes(bytes)?;
+        Ok((document, hints))
     }
 
     /// The eager shell: catalog, page tree, page dictionaries and `/Info`.
