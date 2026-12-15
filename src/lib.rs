@@ -8,9 +8,11 @@
 //! Keeping the facade thin is deliberate: when the vendored fork is ready to
 //! expose a different object model, only this crate's public surface changes.
 
+pub mod error;
 pub mod lazy;
 pub mod linearization;
 
+pub use error::{EngineError, ErrorKind};
 pub use lazy::{LazyDocument, RecoveryPolicy};
 pub use linearization::{linearization, Linearization};
 pub use lopdf;
