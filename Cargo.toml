@@ -5,7 +5,7 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/typographia/torcular-syntax"
-rust-version = "1.88"
+rust-version = "1.89"
 
 # The browser target needs getrandom's wasm_js backend for encryption IVs.
 # Native keeps lopdf's date and rayon features; the wasm core is single-threaded
