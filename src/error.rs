@@ -91,10 +91,7 @@ impl EngineError {
     }
 
     /// Wrap an underlying error.
-    pub fn with_source(
-        mut self,
-        source: impl std::error::Error + Send + Sync + 'static,
-    ) -> Self {
+    pub fn with_source(mut self, source: impl std::error::Error + Send + Sync + 'static) -> Self {
         self.source = Some(Box::new(source));
         self
     }
@@ -169,7 +166,8 @@ mod tests {
     #[test]
     fn io_errors_map_to_the_io_kind() {
         use std::error::Error as _;
-        let error: EngineError = std::io::Error::new(std::io::ErrorKind::NotFound, "missing").into();
+        let error: EngineError =
+            std::io::Error::new(std::io::ErrorKind::NotFound, "missing").into();
         assert_eq!(error.kind(), ErrorKind::Io);
         assert!(error.source().is_some());
     }
