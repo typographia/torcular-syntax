@@ -51,11 +51,20 @@ impl std::fmt::Debug for LazyDocument {
 }
 
 fn options(password: Option<&str>, policy: RecoveryPolicy) -> LoadOptions {
+    options_with_pubsec_key(password, policy, None)
+}
+
+fn options_with_pubsec_key(
+    password: Option<&str>,
+    policy: RecoveryPolicy,
+    pubsec_file_key: Option<Vec<u8>>,
+) -> LoadOptions {
     LoadOptions {
         max_decompressed_size: Some(DEFAULT_MAX_DECOMPRESSED_SIZE),
         intern_dictionaries: true,
         password: password.map(str::to_string),
         force_reconstruct: policy == RecoveryPolicy::Scan,
+        pubsec_file_key,
         ..LoadOptions::default()
     }
 }
@@ -98,6 +107,37 @@ impl LazyDocument {
         };
         let reader =
             Reader::with_range_source(Box::new(source), options(password, policy)).read_shell()?;
+        Ok(Self { reader })
+    }
+
+    /// Like [`LazyDocument::open_file_with_password`], but unlocks an
+    /// Adobe.PubSec document with an already-unwrapped file-encryption key
+    /// (see `torcular_content::pubsec`).  The key is used while reading the
+    /// shell and page objects on demand.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_file_with_pubsec_key(path: impl AsRef<Path>, key: Vec<u8>) -> Result<Self> {
+        Self::open_file_with_pubsec_key_and_policy(path, key, RecoveryPolicy::Strict)
+    }
+
+    /// Like [`LazyDocument::open_file_with_pubsec_key`], choosing the
+    /// cross-reference recovery policy.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_file_with_pubsec_key_and_policy(
+        path: impl AsRef<Path>,
+        key: Vec<u8>,
+        policy: RecoveryPolicy,
+    ) -> Result<Self> {
+        let file = std::fs::File::open(path)?;
+        let length = file.metadata()?.len() as usize;
+        let source = FileRangeSource {
+            file: Mutex::new(file),
+            length,
+        };
+        let reader = Reader::with_range_source(
+            Box::new(source),
+            options_with_pubsec_key(None, policy, Some(key)),
+        )
+        .read_shell()?;
         Ok(Self { reader })
     }
 
